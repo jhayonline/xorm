@@ -1,4 +1,5 @@
-grab { place, keys_of, only_key_of } from "table";
+grab { place, columns_of, keys_of, only_key_of } from "table";
+grab { FieldInfo } from "std::types";
 grab { Value, value_of } from "value";
 grab { field_of } from "row";
 grab { join, replace } from "std::text";
@@ -26,12 +27,12 @@ export function compared<T>(name: string, operator: string, value: Value) -> Con
 }
 
 export function matching<T>(name: string, pattern: string) -> Condition<T> {
-    return Condition<T> { sql: "{place<T>(name)} LIKE ? ESCAPE '\\'", values: [Value::Text(pattern)] };
+    return Condition<T> { sql: "{place<T>(name)} LIKE ? ESCAPE '!'", values: [Value::Text(pattern)] };
 }
 
 # The text without a meaning for `%` and `_`.
 export function literally(text: string) -> string {
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    return text.replace("!", "!!").replace("%", "!%").replace("_", "!_");
 }
 
 # The row whose key has this JSON.
@@ -41,25 +42,38 @@ export function is_key<T>(json: string) -> Condition<T> {
     return compared<T>(key.name, "=", value_of(json, key.holds));
 }
 
+# The rows whose keys have one of these JSONs.
+export function is_among<T>(keys: list<string>) -> Condition<T> {
+    let key = only_key_of<T>();
+    let marks = join(keys.map(fn(json: string) -> string => "?"), ", ");
+
+    return Condition<T> { sql: "{place<T>(key.name)} IN ({marks})", values: keys.map(fn(json: string) -> Value => value_of(json, key.holds)) };
+}
+
 # This very row.
 export function of_key<T>(row: T) -> Condition<T> {
-    let mut parts: list<string> = [];
-    let mut values: list<Value> = [];
-    for (key in keys_of<T>()) {
-        parts = parts.append("{place<T>(key.name)} = ?");
-        values = values.append(value_of(field_of(row, key.name), key.holds));
-    }
+    return of_columns(row, keys_of<T>().map(fn(key: FieldInfo) -> string => key.name));
+}
 
-    return Condition<T> { sql: join(parts, " AND "), values: values };
+# The rows that are the same as this one in these columns.
+export function of_columns<T>(row: T, names: list<string>) -> Condition<T> {
+    let columns = columns_of<T>().filter(fn(column: FieldInfo) -> bool => contains(names, column.name));
+
+    return Condition<T> {
+        sql: join(columns.map(fn(column: FieldInfo) -> string => "{place<T>(column.name)} = ?"), " AND "),
+        values: columns.map(fn(column: FieldInfo) -> Value => value_of(field_of(row, column.name), column.holds))
+    };
 }
 
 # The `WHERE` of a query, or nothing.
 export function where_sql<T>(conditions: list<Condition<T>>) -> string {
+    return joined(" WHERE ", conditions);
+}
+
+export function joined<T>(word: string, conditions: list<Condition<T>>) -> string {
     if (len(conditions) == 0) return "";
 
-    let parts = conditions.map(fn(condition: Condition<T>) -> string => condition.sql);
-
-    return " WHERE " + join(parts, " AND ");
+    return word + join(conditions.map(fn(condition: Condition<T>) -> string => condition.sql), " AND ");
 }
 
 export function values_in<T>(conditions: list<Condition<T>>) -> list<Value> {
