@@ -1,0 +1,149 @@
+# What only a database on a server has: connections that end, tables that change while
+# statements are prepared, and types that SQLite doesn't know.
+
+grab { ConnectOptions, Database, Value, find_by_sql } from "xorm";
+grab { by, test_url } from "entities";
+grab { check, fails } from "checks";
+grab { DateTime } from "std::time";
+grab { Decimal } from "std::decimal";
+grab { Uuid } from "std::uuid";
+grab { join } from "std::text";
+
+struct Kinds {
+    small: i32,
+    whole: i32,
+    large: i64,
+    negative: i64,
+    huge: string,
+    exact: Decimal,
+    fraction: float,
+    short: float,
+    yes: bool,
+    letters: string,
+    day: string,
+    moment: DateTime,
+    clock: string,
+    data: map<string, list<i32>>,
+    missing: Option<string>,
+    id: Uuid
+}
+
+const POSTGRES_KINDS: string = "SELECT 7::smallint AS small, -5 AS whole, 9223372036854775807::bigint AS large, -1::bigint AS negative, '18446744073709551615'::numeric AS huge,
+    12.50::numeric AS exact, 0.1::float8 AS fraction, 1.5::float4 AS short, true AS yes, 'a''b'::char(3) AS letters, '2026-01-15'::date AS day,
+    '2026-01-15 10:30:00.25+01'::timestamptz AS moment, '08:05:09'::time AS clock, '{{\"a\": [1, 2]}}'::jsonb AS data, NULL::text AS missing, '936DA01F-9abd-4d9d-80c7-02af85c822a8'::uuid AS id";
+const MYSQL_KINDS: string = "SELECT CAST(7 AS SIGNED) AS small, -5 AS whole, 9223372036854775807 AS large, -1 AS negative, CAST(18446744073709551615 AS UNSIGNED) AS huge,
+    12.50 AS exact, 0.1e0 AS fraction, CAST(1.5 AS FLOAT) AS short, true AS yes, 'a''b' AS letters, DATE '2026-01-15' AS day,
+    TIMESTAMP '2026-01-15 09:30:00.25' AS moment, TIME '08:05:09' AS clock, CAST('{{\"a\": [1, 2]}}' AS JSON) AS data, NULL AS missing, CAST(X'936DA01F9abd4d9d80c702af85c822a8' AS BINARY(16)) AS id";
+
+async function kinds() -> null {
+    let db = await Database::connect(test_url());
+    let row = (await find_by_sql<Kinds>(by("", POSTGRES_KINDS, MYSQL_KINDS), []).all(db))[0];
+    check("whole numbers", "{row.small} {row.whole} {row.large} {row.negative} {row.huge}", "7 -5 9223372036854775807 -1 18446744073709551615");
+    check("other numbers", "{row.exact} {row.fraction} {row.short} {row.yes}", "12.5 0.1 1.5 true");
+    check("texts", "{row.letters} {row.day} {row.clock} {serialize(row.missing)} {row.id}", "a'b 2026-01-15 08:05:09 null 936da01f-9abd-4d9d-80c7-02af85c822a8");
+    check("the rest", "{row.moment} {serialize(row.data)}", "2026-01-15T09:30:00.25Z {{\"a\":[1,2]}}");
+
+    await db.execute_unprepared("DROP TABLE IF EXISTS numbers");
+    await db.execute_unprepared(by("", "CREATE TABLE numbers (a SMALLINT, b INT, c real, d timestamp)", "CREATE TABLE numbers (a SMALLINT, b INT, c TINYINT, d DATETIME)"));
+    await db.execute("INSERT INTO numbers VALUES (?, ?, ?, ?)", [Value::of(-32768), Value::of(-2147483647), Value::of(-3), Value::of(DateTime::from_unix(0i64))]);
+    let numbers = await find_by_sql<Numbers>("SELECT * FROM numbers", []).all(db);
+    check("with a sign", serialize(numbers), "[{{\"a\":-32768,\"b\":-2147483647,\"c\":-3.0,\"d\":\"1970-01-01T00:00:00Z\"}}]");
+    await db.execute_unprepared("DROP TABLE numbers");
+    await db.close();
+}
+
+struct Numbers {
+    a: i32,
+    b: i32,
+    c: float,
+    d: DateTime
+}
+
+struct Number {
+    n: i64
+}
+
+async function number(db: Database, sql: string) -> i64 {
+    return (await find_by_sql<Number>(sql, []).all(db))[0].n;
+}
+
+# The server ends a connection of the pool, as when it starts again.
+async function lost() -> null {
+    let db = await Database::connect_with(ConnectOptions { url: test_url(), max_connections: 1 });
+    let admin = await Database::connect(test_url());
+    let id = await number(db, by("", "SELECT pg_backend_pid() AS n", "SELECT CONNECTION_ID() AS n"));
+    let end = by("", "SELECT pg_terminate_backend({id})", "KILL {id}");
+    await admin.execute_unprepared(end);
+
+    let mut problem = "";
+    try {
+        await number(db, "SELECT 1 AS n");
+    } catch (error) {
+        problem = error.message;
+    }
+    let is_said = contains(problem, "the connection to the database was lost");
+    let next = await number(db, "SELECT 5 AS n");
+    check("one query fails, and the next gets a new connection", "{is_said} {next}", "true 5");
+
+    # In the middle of a transaction, nothing may go on as if it were still there.
+    let tx = await db.begin();
+    let inside = (await find_by_sql<Number>(by("", "SELECT pg_backend_pid() AS n", "SELECT CONNECTION_ID() AS n"), []).all(tx))[0].n;
+    await admin.execute_unprepared(by("", "SELECT pg_terminate_backend({inside})", "KILL {inside}"));
+    try {
+        await find_by_sql<Number>("SELECT 1 AS n", []).all(tx);
+    } catch (error) {
+        problem = error.message;
+    }
+    await fails("the rest of the transaction", async fn() -> null { await tx.execute("SELECT 1", []); }, "the connection to the database was lost in the middle of a transaction, and nothing of it was saved");
+    await tx.rollback();
+    let after = await number(db, "SELECT 6 AS n");
+    check("the pool goes on", "{after}", "6");
+    await db.close();
+    await admin.close();
+}
+
+# The server keeps statements, and a table may change under them.
+async function prepared() -> null {
+    let db = await Database::connect_with(ConnectOptions { url: test_url(), max_connections: 1 });
+    await db.execute_unprepared("DROP TABLE IF EXISTS changing");
+    await db.execute_unprepared("CREATE TABLE changing (n INT)");
+    await db.execute("INSERT INTO changing VALUES (?)", [Value::of(3)]);
+    let before = await number(db, "SELECT * FROM changing");
+    await db.execute_unprepared("ALTER TABLE changing ADD COLUMN m INT");
+    await db.execute_unprepared(by("", "ALTER TABLE changing ALTER COLUMN n TYPE bigint", "ALTER TABLE changing MODIFY n BIGINT"));
+    let after = await number(db, "SELECT * FROM changing");
+    check("a table that changed", "{before} {after}", "3 3");
+    await db.execute_unprepared("DROP TABLE changing");
+
+    let mut total = 0i64;
+    for (i in range(0, 250)) total = total + await number(db, "SELECT {i} AS n");
+    check("more statements than are kept", "{total}", "31125");
+
+    # An error leaves the connection fit for the next query.
+    for (i in range(0, 3)) {
+        await fails("no table", async fn() -> null { await db.execute("SELECT * FROM nowhere WHERE a = ?", [Value::of(1)]); }, by("", "relation \"nowhere\" does not exist", "Table 'shop.nowhere' doesn't exist"));
+    }
+    let next = await number(db, "SELECT 7 AS n");
+    check("after errors", "{next}", "7");
+    try {
+        await db.execute("SELECT ?", []);
+        check("a value is missing", "no error", "an error");
+    } catch (error) {
+        let last = await number(db, "SELECT 8 AS n");
+        check("after a missing value", "{last}", "8");
+    }
+    await db.close();
+}
+
+async function addresses() -> null {
+    await fails("nobody there", async fn() -> null { await Database::connect(by("", "postgres://a:b@127.0.0.1:1/x", "mysql://a:b@127.0.0.1:1/x")); }, "can't open `x at 127.0.0.1:1`: unable to connect TCP socket");
+    await fails("an option", async fn() -> null { await Database::connect(by("", "postgres://a@b/c?wrong=1", "mysql://a@b/c?wrong=1")); }, "xorm doesn't know the option `wrong` in the address of the database: take it out");
+    await fails("no user", async fn() -> null { await Database::connect(by("", "postgres://b/c", "mysql://b/c")); }, "the address of the database has no user: write it like `postgres://user:password@localhost/shop`");
+}
+
+export async function on_a_server() -> null {
+    await addresses();
+    await kinds();
+    await prepared();
+    await lost();
+}
