@@ -1,5 +1,10 @@
+grab { Address, read_address } from "address";
+grab { Answer, DbBackend, is_sqlite } from "backend";
+grab { MySqlSession, open_mysql } from "mysql";
+grab { PostgresSession, open_postgres } from "postgres";
+grab { open_sqlite, run_sqlite } from "sqlite";
 grab { Value } from "value";
-grab { open, execute, prepare, bind_i64, bind_float, bind_string, bind_null, step, column_count, column_is_null, column_string, finalize, close } from "std::db";
+grab { close, execute } from "std::db";
 grab { slice, starts_with } from "std::text";
 grab { sleep_millis, monotonic_millis } from "std::time";
 
@@ -10,79 +15,153 @@ export struct ConnectOptions {
     acquire_timeout_ms: i64 = 8000
 }
 
+enum Connection {
+    Unopened,
+    Closed,
+    Sqlite(i64),
+    Postgres(PostgresSession),
+    MySql(MySqlSession)
+}
+
 # A pool of connections. Each query borrows one, so tasks don't wait for each other. All
 # copies of a `Database` are the same pool.
 export struct Database {
+    backend: DbBackend,
+    # The file of SQLite, or nothing.
     path: string,
+    address: Address,
     timeout_ms: i64,
-    # What SQLite calls each connection: 0 before it is opened and `CLOSED` at the end.
-    handles: list<i64>,
-    busy: list<bool>
+    connections: list<Connection>,
+    busy: list<bool>,
+    # When each was last in use.
+    times: list<i64>
 }
 
-const CLOSED: i64 = -1;
+# A server may have ended a connection that waited longer than this.
+const LONG: i64 = 20000;
 
-# `sqlite://shop.db` is a file, which is made if there is none, and `sqlite::memory:` is a
-# database that is gone when the program ends.
+# --- Connecting ---
+
+# `postgres://user:password@host/shop`, `mysql://user:password@host/shop`, a file as in
+# `sqlite://shop.db`, or `sqlite::memory:`, which is gone when the program ends.
 export async function Database::connect(url: string) -> Database {
     return await Database::connect_with(ConnectOptions { url: url });
 }
 
 export async function Database::connect_with(options: ConnectOptions) -> Database {
-    let url = options.url;
-    if (!starts_with(url, "sqlite:")) panic("`{url}` isn't an address that xorm knows: use `sqlite://shop.db`");
     if (options.max_connections < 1) panic("a pool has at least one connection, not {options.max_connections}");
 
-    let start = starts_with(url, "sqlite://") ? 9 : 7;
-    let path = slice(url, start, len(url));
-    if (len(path) == 0) panic("`{url}` has no file: use `sqlite://shop.db`");
-
+    let backend = backend_of(options.url);
+    let path = is_sqlite(backend) ? sqlite_path(options.url) : "";
     # Every connection to `:memory:` would have a database of its own.
     let count = path == ":memory:" ? 1 : options.max_connections;
     let db = Database {
+        backend: backend,
         path: path,
+        address: address_for(backend, options.url),
         timeout_ms: options.acquire_timeout_ms,
-        handles: range(0, count).map(fn(i: i32) -> i64 => 0i64),
-        busy: range(0, count).map(fn(i: i32) -> bool => false)
+        connections: range(0, count).map(fn(i: i32) -> Connection => Connection::Unopened),
+        busy: range(0, count).map(fn(i: i32) -> bool => false),
+        times: range(0, count).map(fn(i: i32) -> i64 => 0i64)
     };
 
-    # A wrong path fails here, and not at the first query.
+    # A wrong address fails here, and not at the first query.
     db.give_back(db.lend());
     return db;
 }
 
-function connection(path: string) -> i64 {
-    let handle = open(path);
-    execute(handle, "PRAGMA foreign_keys = ON");
+function backend_of(url: string) -> DbBackend {
+    if (starts_with(url, "sqlite:")) return DbBackend::Sqlite;
+    if (starts_with(url, "postgres://") || starts_with(url, "postgresql://")) return DbBackend::Postgres;
+    if (starts_with(url, "mysql://") || starts_with(url, "mariadb://")) return DbBackend::MySql;
 
-    # Reading and writing can go on at the same time.
-    if (path != ":memory:") execute(handle, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
-
-    return handle;
+    # Not the address itself, as it may have a password in it.
+    panic("the address of a database starts with `sqlite://`, `postgres://` or `mysql://`");
 }
 
-# A connection for one user. Waits if all are in use.
-export function Database::lend(db: Database) -> i64 {
-    let mut handles = db.handles;
+function sqlite_path(url: string) -> string {
+    let start = starts_with(url, "sqlite://") ? 9 : 7;
+    let path = slice(url, start, len(url));
+    if (path == "") panic("`{url}` has no file: use `sqlite://shop.db`");
+
+    return path;
+}
+
+function address_for(backend: DbBackend, url: string) -> Address {
+    return match backend {
+        Sqlite => Address { user: "", password: "", host: "", port: 0i64, database: "" }
+        Postgres => read_address(url, 5432i64)
+        MySql => read_address(url, 3306i64)
+    };
+}
+
+function open(db: Database) -> Connection {
+    try {
+        return match db.backend {
+            Sqlite => Connection::Sqlite(open_sqlite(db.path))
+            Postgres => Connection::Postgres(open_postgres(db.address))
+            MySql => Connection::MySql(open_mysql(db.address))
+        };
+    } catch (error) {
+        let name = is_sqlite(db.backend) ? db.path : "{db.address.database} at {db.address.endpoint()}";
+        panic("can't open `{name}`: {error.message}");
+    }
+}
+
+function shut(connection: Connection) -> null {
+    return match connection {
+        Unopened => null
+        Closed => null
+        Sqlite(handle) => close(handle)
+        Postgres(session) => session.shut()
+        MySql(session) => session.shut()
+    };
+}
+
+function is_open(connection: Connection) -> bool {
+    return match connection {
+        Unopened => false
+        Closed => false
+        _ => true
+    };
+}
+
+function is_closed(connection: Connection) -> bool {
+    return match connection {
+        Closed => true
+        _ => false
+    };
+}
+
+function is_broken(connection: Connection) -> bool {
+    return match connection {
+        Postgres(session) => session.is_broken()
+        MySql(session) => session.is_broken()
+        _ => false
+    };
+}
+
+# --- The pool ---
+
+# The place of a connection for one user. Waits if all are in use.
+export function Database::lend(db: Database) -> i32 {
     let mut busy = db.busy;
     let start = monotonic_millis();
 
     while (true) {
         for (i in range(0, len(busy))) {
-            if (handles[i] == CLOSED) panic("the database is closed");
+            if (is_closed(db.connections[i])) panic("the database is closed");
             if (busy[i]) skip;
 
             busy[i] = true;
-            if (handles[i] != 0i64) return handles[i];
-
             try {
-                handles[i] = connection(db.path);
+                make_ready(db, i);
             } catch (error) {
                 busy[i] = false;
-                panic("can't open `{db.path}`: {error.message}");
+                panic(error.message);
             }
 
-            return handles[i];
+            return i;
         }
 
         if (monotonic_millis() - start > db.timeout_ms) {
@@ -91,25 +170,54 @@ export function Database::lend(db: Database) -> i64 {
         sleep_millis(1i64);
     }
 
-    return 0i64;
+    return 0;
 }
 
-export function Database::give_back(db: Database, handle: i64) -> null {
-    let mut busy = db.busy;
-    for (i in range(0, len(busy))) {
-        if (db.handles[i] == handle) busy[i] = false;
+# Opens the connection if it isn't, or if the server ended it while nobody used it.
+function make_ready(db: Database, place: i32) -> null {
+    let mut connections = db.connections;
+    let waited = monotonic_millis() - db.times[place];
+    if (is_open(connections[place]) && waited > LONG && !is_sqlite(db.backend)) {
+        try {
+            run_on(connections[place], "SELECT 1", []);
+        } catch (error) {
+            shut(connections[place]);
+            connections[place] = Connection::Unopened;
+        }
     }
+
+    if (!is_open(connections[place])) connections[place] = open(db);
+}
+
+export function Database::give_back(db: Database, place: i32) -> null {
+    let mut connections = db.connections;
+    let mut busy = db.busy;
+    let mut times = db.times;
+    if (is_broken(connections[place])) {
+        shut(connections[place]);
+        connections[place] = Connection::Unopened;
+    }
+    times[place] = monotonic_millis();
+    busy[place] = false;
+}
+
+export function Database::connection(db: Database, place: i32) -> Connection {
+    return db.connections[place];
+}
+
+export function Database::get_database_backend(db: Database) -> DbBackend {
+    return db.backend;
 }
 
 # Waits for the queries that are running. After it, the database can't be used any more.
 export async function Database::close(db: Database) -> null {
-    let mut handles = db.handles;
-    for (i in range(0, len(handles))) {
+    let mut connections = db.connections;
+    for (i in range(0, len(connections))) {
         while (db.busy[i]) sleep_millis(1i64);
 
-        let handle = handles[i];
-        handles[i] = CLOSED;
-        if (handle > 0i64) close(handle);
+        let connection = connections[i];
+        connections[i] = Connection::Closed;
+        shut(connection);
     }
 }
 
@@ -118,58 +226,111 @@ export async function Database::close(db: Database) -> null {
 # Several changes that all happen or not at all. It has a connection of its own.
 export struct Transaction {
     db: Database,
-    handle: i64,
+    place: i32,
+    # 0, or how many transactions this one is in.
+    depth: i32,
     # One value, which all copies of the transaction see.
     over: list<bool>
 }
 
 export async function Database::begin(db: Database) -> Transaction {
-    let handle = db.lend();
+    let place = db.lend();
     try {
-        # Takes the right to write now, as it can't be refused halfway then.
-        execute(handle, "BEGIN IMMEDIATE");
+        # SQLite takes the right to write now, as it can't be refused halfway then.
+        execute_on(db.connection(place), is_sqlite(db.backend) ? "BEGIN IMMEDIATE" : "BEGIN");
     } catch (error) {
-        db.give_back(handle);
+        db.give_back(place);
         panic(error.message);
     }
 
     return Transaction {
         db: db,
-        handle: handle,
+        place: place,
+        depth: 0,
         over: [false]
     };
 }
 
-export function Transaction::lend(tx: Transaction) -> i64 {
-    if (tx.over[0]) panic("the transaction is over");
+# A part of this transaction that can be undone alone.
+export async function Transaction::begin(tx: Transaction) -> Transaction {
+    let depth = tx.depth + 1;
+    run(tx, "SAVEPOINT xorm_{depth}");
 
-    return tx.handle;
+    return Transaction {
+        db: tx.db,
+        place: tx.place,
+        depth: depth,
+        over: [false]
+    };
 }
 
-export function Transaction::give_back(tx: Transaction, handle: i64) -> null {
+export function Transaction::lend(tx: Transaction) -> i32 {
+    if (tx.over[0]) panic("the transaction is over");
+    if (is_broken(tx.db.connection(tx.place))) panic("the connection to the database was lost in the middle of a transaction, and nothing of it was saved");
+
+    return tx.place;
+}
+
+export function Transaction::give_back(tx: Transaction, place: i32) -> null {
     return null;
 }
 
-function finish(tx: Transaction, sql: string) -> null {
-    let handle = tx.lend();
-    execute(handle, sql);
+export function Transaction::connection(tx: Transaction, place: i32) -> Connection {
+    return tx.db.connection(place);
+}
 
+export function Transaction::get_database_backend(tx: Transaction) -> DbBackend {
+    return tx.db.backend;
+}
+
+# In Postgres, one error undoes all of a transaction, and `COMMIT` doesn't say so.
+function has_failed(connection: Connection) -> bool {
+    return match connection {
+        Postgres(session) => session.state[0] == "E"
+        _ => false
+    };
+}
+
+function finish(tx: Transaction, sql: string) -> null {
+    execute_on(tx.db.connection(tx.lend()), sql);
+    leave(tx);
+}
+
+function leave(tx: Transaction) -> null {
     let mut over = tx.over;
     over[0] = true;
-    tx.db.give_back(handle);
+    if (tx.depth == 0) tx.db.give_back(tx.place);
 }
 
 export async function Transaction::commit(tx: Transaction) -> null {
-    finish(tx, "COMMIT");
+    if (has_failed(tx.db.connection(tx.lend()))) {
+        await tx.rollback();
+        panic("a query of this transaction failed, so Postgres saved nothing of it: use `tx.begin()` around what may fail");
+    }
+
+    finish(tx, tx.depth == 0 ? "COMMIT" : "RELEASE SAVEPOINT xorm_{tx.depth}");
 }
 
 export async function Transaction::rollback(tx: Transaction) -> null {
-    finish(tx, "ROLLBACK");
+    if (!tx.over[0] && is_broken(tx.db.connection(tx.place))) {
+        # The server undoes what isn't finished when a connection ends.
+        leave(tx);
+        return;
+    }
+
+    finish(tx, tx.depth == 0 ? "ROLLBACK" : "ROLLBACK TO SAVEPOINT xorm_{tx.depth}");
 }
 
 # Commits when `work` is done, and rolls back if it raises an error.
 export async function Database::transaction<R>(db: Database, work: fn(Transaction) -> Task<R>) -> R {
-    let tx = await db.begin();
+    return await carry_out(await db.begin(), work);
+}
+
+export async function Transaction::transaction<R>(tx: Transaction, work: fn(Transaction) -> Task<R>) -> R {
+    return await carry_out(await tx.begin(), work);
+}
+
+async function carry_out<R>(tx: Transaction, work: fn(Transaction) -> Task<R>) -> R {
     try {
         let result = await work(tx);
         await tx.commit();
@@ -183,6 +344,32 @@ export async function Database::transaction<R>(db: Database, work: fn(Transactio
 
 # --- Running SQL ---
 
+function run_on(connection: Connection, sql: string, values: list<Value>) -> Answer {
+    return match connection {
+        Sqlite(handle) => run_sqlite(handle, sql, values)
+        Postgres(session) => session.run(sql, values)
+        MySql(session) => session.run(sql, values)
+        _ => gone()
+    };
+}
+
+function execute_on(connection: Connection, sql: string) -> null {
+    return match connection {
+        Sqlite(handle) => execute(handle, sql)
+        Postgres(session) => session.execute(sql)
+        MySql(session) => session.execute(sql)
+        _ => gone_too()
+    };
+}
+
+function gone() -> Answer {
+    panic("the database is closed");
+}
+
+function gone_too() -> null {
+    panic("the database is closed");
+}
+
 # Runs SQL as it is, such as `CREATE TABLE`. Never put text from outside in it.
 export async function Database::execute_unprepared(db: Database, sql: string) -> null {
     run(db, sql);
@@ -193,57 +380,40 @@ export async function Transaction::execute_unprepared(tx: Transaction, sql: stri
 }
 
 function run<C>(db: C, sql: string) -> null {
-    let handle = db.lend();
+    let place = db.lend();
     try {
-        execute(handle, sql);
+        execute_on(db.connection(place), sql);
     } catch (error) {
-        db.give_back(handle);
+        db.give_back(place);
         panic(error.message);
     }
-    db.give_back(handle);
+    db.give_back(place);
 }
 
-# The rows that a query gives, each with a text for every column, or `None` for a null.
+# Runs SQL with a value for each `?`, and gives how many rows it changed.
+export async function Database::execute(db: Database, sql: string, values: list<Value>) -> i64 {
+    return ask(db, sql, values).affected;
+}
+
+export async function Transaction::execute(tx: Transaction, sql: string, values: list<Value>) -> i64 {
+    return ask(tx, sql, values).affected;
+}
+
+export function ask<C>(db: C, sql: string, values: list<Value>) -> Answer {
+    let place = db.lend();
+    let mut answer = Answer {};
+    try {
+        answer = run_on(db.connection(place), sql, values);
+    } catch (error) {
+        db.give_back(place);
+        panic(error.message);
+    }
+    db.give_back(place);
+
+    return answer;
+}
+
+# Only the rows.
 export function fetch<C>(db: C, sql: string, values: list<Value>) -> list<list<Option<string>>> {
-    let handle = db.lend();
-    let mut rows: list<list<Option<string>>> = [];
-    try {
-        rows = read(handle, sql, values);
-    } catch (error) {
-        db.give_back(handle);
-        panic(error.message);
-    }
-    db.give_back(handle);
-
-    return rows;
-}
-
-function read(handle: i64, sql: string, values: list<Value>) -> list<list<Option<string>>> {
-    let statement = prepare(handle, sql);
-    let mut rows: list<list<Option<string>>> = [];
-    try {
-        for (i in range(0, len(values))) bind(statement, i + 1, values[i]);
-        while (step(statement)) rows = rows.append(range(0, column_count(statement)).map(fn(i: i32) -> Option<string> => cell(statement, i)));
-    } catch (error) {
-        finalize(statement);
-        panic(error.message);
-    }
-    finalize(statement);
-
-    return rows;
-}
-
-function bind(statement: i64, place: i32, value: Value) -> null {
-    return match value {
-        Nothing => bind_null(statement, place)
-        Whole(number) => bind_i64(statement, place, number)
-        Real(number) => bind_float(statement, place, number)
-        Text(text) => bind_string(statement, place, text)
-    };
-}
-
-function cell(statement: i64, place: i32) -> Option<string> {
-    if (column_is_null(statement, place)) return None;
-
-    return Some(column_string(statement, place));
+    return ask(db, sql, values).rows;
 }
