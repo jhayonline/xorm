@@ -5,7 +5,7 @@
 grab { Table, PrimaryKey, Unique, BelongsTo, KeyOf } from "entity";
 grab { Database, ConnectOptions, Transaction } from "database";
 grab { Condition, not } from "condition";
-grab { Select, Pages } from "select";
+grab { Select, Pages, CountedPage } from "select";
 grab { OnConflict } from "conflict";
 grab { Aggregate, Order } from "aggregate";
 grab { find_by_sql } from "entity";

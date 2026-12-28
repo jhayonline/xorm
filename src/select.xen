@@ -288,8 +288,32 @@ export async function Pages::num_items<T, C>(pages: Pages<T, C>) -> i64 {
 }
 
 export async function Pages::num_pages<T, C>(pages: Pages<T, C>) -> i64 {
-    let items = await pages.num_items();
+    return pages.pages_for(await pages.num_items());
+}
 
+# A page together with how many there are.
+export struct CountedPage<T> {
+    rows: list<T>,
+    num_items: i64,
+    num_pages: i64
+}
+
+# The same as `fetch_page`, `num_items` and `num_pages`, often with a single query: a page that
+# isn't full is the last one, so the database doesn't have to count.
+export async function Pages::fetch_page_and_count<T, C>(pages: Pages<T, C>, page: i64) -> CountedPage<T> {
+    let rows = await pages.fetch_page(page);
+    let found = i64(len(rows));
+    let is_last = found < pages.size && (found > 0i64 || page == 0i64);
+    let items = is_last ? page * pages.size + found : await pages.num_items();
+
+    return CountedPage<T> {
+        rows: rows,
+        num_items: items,
+        num_pages: pages.pages_for(items)
+    };
+}
+
+function pages_for<T, C>(pages: Pages<T, C>, items: i64) -> i64 {
     return (items + pages.size - 1i64) / pages.size;
 }
 

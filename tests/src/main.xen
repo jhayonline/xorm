@@ -110,6 +110,16 @@ async function finding() -> null {
     let last = await pages.fetch_page(1);
     check("pages", "{await pages.num_items()} {await pages.num_pages()} {emails(last)}", "3 2 esi@home.com");
 
+    # Three rows: a full page, the last one, one after it, and an empty table.
+    for (item in [(0i64, 2), (1i64, 1), (2i64, 0)]) {
+        let counted = await pages.fetch_page_and_count(item[0]);
+        check("a page and its counts", "{len(counted.rows)} {counted.num_items} {counted.num_pages}", "{item[1]} 3 2");
+    }
+    let exact = await User::find().paginate(db, 3).fetch_page_and_count(0);
+    check("a last page that is full", "{len(exact.rows)} {exact.num_items} {exact.num_pages}", "3 3 1");
+    let nobody = await User::find().filter(User::age.gt(99)).paginate(db, 2).fetch_page_and_count(0);
+    check("no rows", "{len(nobody.rows)} {nobody.num_items} {nobody.num_pages}", "0 0 0");
+
     let ordered = User::find().order_by_desc(User::age);
     let shop = ordered.filter(User::email.contains("shop"));
     check("counts", "{await ordered.count(db)} {await shop.count(db)}", "3 2");
