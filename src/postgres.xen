@@ -1,0 +1,460 @@
+# The protocol of Postgres, version 3.
+# https://www.postgresql.org/docs/current/protocol.html
+
+grab { Wire, text_of, end_of, wants_tls, needs_tls } from "wire";
+grab { Address } from "address";
+grab { Answer } from "backend";
+grab { Value } from "value";
+grab { from_base64, from_be_bytes, from_list, join, slice, to_base64, to_be_bytes, xor } from "std::bytes";
+grab { hmac_sha256, md5, same, sha256 } from "std::crypto";
+grab { byte_array } from "std::random";
+grab { join as join_texts, parse_i64, split, starts_with, slice as part_of } from "std::text";
+
+# A statement that the server knows by name.
+struct Prepared {
+    name: string,
+    columns: list<string>
+}
+
+export struct PostgresSession {
+    wire: Wire,
+    # The lists have one item each, so that all copies see what changes.
+    prepared: list<map<string, Prepared>>,
+    count: list<i32>,
+    # `I` between transactions, `T` in one, and `E` in one that had an error.
+    state: list<string>
+}
+
+struct Message {
+    kind: string,
+    body: bytes
+}
+
+# What came back for a query, until the server was ready for the next.
+struct Reply {
+    answer: Answer,
+    problem: string = "",
+    code: string = "",
+    was_parsed: bool = false
+}
+
+const MOST_PREPARED: i32 = 100;
+
+# --- Messages ---
+
+function number(value: i32) -> bytes {
+    return to_be_bytes(i64(value), 4);
+}
+
+function short(value: i32) -> bytes {
+    return to_be_bytes(i64(value), 2);
+}
+
+function ended(text: string) -> bytes {
+    return bytes(text) + from_list([0]);
+}
+
+function message(kind: string, parts: list<bytes>) -> bytes {
+    let body = join(parts);
+
+    return join([bytes(kind), number(len(body) + 4), body]);
+}
+
+function next(wire: Wire) -> Message {
+    let head = wire.take(5);
+    let length = from_be_bytes(head, 1, 4);
+    if (length < 4i64 || length > 1073741824i64) wire.lost("the server doesn't talk like Postgres");
+
+    return Message {
+        kind: text_of(head, 0, 1),
+        body: wire.take(i32(length) - 4)
+    };
+}
+
+# The parts of an error, each with a letter that says what it is.
+function part_named(body: bytes, letter: string) -> string {
+    let wanted = bytes(letter)[0];
+    let mut start = 0;
+    while (start < len(body) && body[start] != 0) {
+        let end = end_of(body, start + 1);
+        if (body[start] == wanted) return text_of(body, start + 1, end);
+        start = end + 1;
+    }
+
+    return "";
+}
+
+# --- Connecting ---
+
+export function open_postgres(address: Address) -> PostgresSession {
+    let wire = Wire::open(address);
+    try {
+        if (wants_tls(address.protection)) ask_for_tls(wire, address);
+        log_in(wire, address);
+    } catch (error) {
+        wire.shut();
+        panic(error.message);
+    }
+
+    return PostgresSession {
+        wire: wire,
+        prepared: [{}],
+        count: [0],
+        state: ["I"]
+    };
+}
+
+function ask_for_tls(wire: Wire, address: Address) -> null {
+    wire.send(number(8) + number(80877103));
+    let has_tls = text_of(wire.take(1), 0, 1) == "S";
+    if (!has_tls && needs_tls(address.protection)) panic("the server has no TLS, and the address asks for it");
+    # Bytes that came before TLS could be from anyone.
+    if (len(wire.held[0]) != wire.place[0]) panic("the server sent more than an answer before TLS began");
+
+    if (has_tls) wire.protect(address);
+}
+
+function log_in(wire: Wire, address: Address) -> null {
+    let settings = [
+        "user", address.user,
+        "database", address.database,
+        "client_encoding", "UTF8",
+        "DateStyle", "ISO, MDY",
+        "TimeZone", "UTC",
+        "application_name", "xorm"
+    ];
+    let body = join([number(196608)] + settings.map(ended) + [from_list([0])]);
+    wire.send(number(len(body) + 4) + body);
+
+    # Whether the server still has to show that it knows the password too.
+    let mut expected = bytes("");
+    let mut owes_proof = false;
+    while (true) {
+        let found = next(wire);
+        if (found.kind == "E") panic(part_named(found.body, "M"));
+        if (found.kind == "Z") return;
+        if (found.kind != "R") skip;
+
+        let step = from_be_bytes(found.body, 0, 4);
+        if (step == 0i64) {
+            if (owes_proof) panic("the server didn't show that it knows the password");
+        } else if (step == 3i64) {
+            wire.send(message("p", [ended(address.password)]));
+        } else if (step == 5i64) {
+            let inner = hex(md5(bytes(address.password) + bytes(address.user)));
+            wire.send(message("p", [ended("md5" + hex(md5(bytes(inner) + slice(found.body, 4, 8))))]));
+        } else if (step == 10i64) {
+            owes_proof = true;
+            expected = prove(wire, address.password, found.body);
+        } else if (step == 12i64) {
+            check_server(text_of(found.body, 4, len(found.body)), expected);
+            owes_proof = false;
+        } else {
+            panic("the server asks for a way to log in that xorm doesn't know");
+        }
+    }
+}
+
+function hex(data: bytes) -> string {
+    let digits = split("0 1 2 3 4 5 6 7 8 9 a b c d e f", " ");
+
+    return join_texts(range(0, len(data)).map(fn(i: i32) -> string {
+        let high = data[i] / 16;
+
+        return digits[high] + digits[data[i] - high * 16];
+    }), "");
+}
+
+# SCRAM-SHA-256, where the password isn't sent. Gives what the server has to answer.
+# https://www.rfc-editor.org/rfc/rfc5802
+function prove(wire: Wire, password: string, body: bytes) -> bytes {
+    if (!contains(offered(body), "SCRAM-SHA-256")) panic("the server asks for a way to log in that xorm doesn't know");
+
+    let nonce = to_base64(byte_array(18i64));
+    let first = "n=,r={nonce}";
+    let opening = bytes("n,," + first);
+    wire.send(message("p", [ended("SCRAM-SHA-256"), number(len(opening)), opening]));
+
+    let reply = next(wire);
+    if (reply.kind == "E") panic(part_named(reply.body, "M"));
+    if (reply.kind != "R" || from_be_bytes(reply.body, 0, 4) != 11i64) panic("the server doesn't talk like Postgres");
+    let challenge = text_of(reply.body, 4, len(reply.body));
+    let both = setting_in(challenge, "r=");
+    let rounds = match parse_i64(setting_in(challenge, "i=")) {
+        Some(rounds) => rounds
+        None => 0i64
+    };
+    if (!starts_with(both, nonce) || rounds < 1i64 || rounds > 1000000i64) panic("the server doesn't talk like Postgres");
+
+    let salted = salted_password(bytes(password), base64(setting_in(challenge, "s=")), rounds);
+    let key = hmac_sha256(salted, bytes("Client Key"));
+    let last = "c=biws,r={both}";
+    let everything = bytes(first + "," + challenge + "," + last);
+    let proof = to_base64(xor(key, hmac_sha256(sha256(key), everything)));
+    wire.send(message("p", [bytes(last + ",p=" + proof)]));
+
+    return hmac_sha256(hmac_sha256(salted, bytes("Server Key")), everything);
+}
+
+function offered(body: bytes) -> list<string> {
+    let mut names: list<string> = [];
+    let mut start = 4;
+    while (start < len(body) && body[start] != 0) {
+        let end = end_of(body, start);
+        names = names.append(text_of(body, start, end));
+        start = end + 1;
+    }
+
+    return names;
+}
+
+function setting_in(text: string, name: string) -> string {
+    for (part in split(text, ",")) if (starts_with(part, name)) return part_of(part, len(name), len(part));
+
+    return "";
+}
+
+function base64(text: string) -> bytes {
+    return match from_base64(text) {
+        Some(data) => data
+        None => bytes("")
+    };
+}
+
+function salted_password(password: bytes, salt: bytes, rounds: i64) -> bytes {
+    let mut block = hmac_sha256(password, salt + number(1));
+    let mut found = block;
+    for (round in range(1i64, rounds)) {
+        block = hmac_sha256(password, block);
+        found = xor(found, block);
+    }
+
+    return found;
+}
+
+function check_server(text: string, expected: bytes) -> null {
+    if (!same(base64(setting_in(text, "v=")), expected)) panic("the server didn't show that it knows the password");
+}
+
+# --- Queries ---
+
+export function PostgresSession::is_broken(session: PostgresSession) -> bool {
+    return session.wire.is_lost();
+}
+
+export function PostgresSession::shut(session: PostgresSession) -> null {
+    if (!session.is_broken()) {
+        try {
+            session.wire.send(message("X", []));
+        } catch (error) {
+            # Then the server knows already.
+        }
+    }
+    session.wire.shut();
+}
+
+# One or several statements as they are, without values.
+export function PostgresSession::execute(session: PostgresSession, sql: string) -> null {
+    session.wire.send(message("Q", [ended(sql)]));
+    let reply = reply_of(session, []);
+    if (reply.problem != "") panic(reply.problem);
+}
+
+export function PostgresSession::run(session: PostgresSession, sql: string, values: list<Value>) -> Answer {
+    let all = session.prepared[0];
+    if (!contains(all, sql)) return first_run(session, sql, values);
+
+    let known = all[sql];
+    let was_free = session.state[0] == "I";
+    session.wire.send(join([bind(known.name, values), message("S", [])]));
+    let reply = reply_of(session, known.columns);
+    if (reply.problem == "") return reply.answer;
+
+    # The table changed since, or something between here and the server forgot the statement.
+    # Nothing of it was done, so it can start again.
+    let is_old = reply.code == "0A000" || reply.code == "26000";
+    if (!is_old || !was_free) panic(reply.problem);
+    forget_all(session);
+
+    return first_run(session, sql, values);
+}
+
+function first_run(session: PostgresSession, sql: string, values: list<Value>) -> Answer {
+    if (len(session.prepared[0]) >= MOST_PREPARED) forget_all(session);
+
+    let mut count = session.count;
+    count[0] = count[0] + 1;
+    let name = "xorm_{count[0]}";
+    let parse = message("P", [ended(name), ended(numbered(sql)), short(0)]);
+    let describe = message("D", [bytes("S"), ended(name)]);
+    session.wire.send(join([parse, describe, bind(name, values), message("S", [])]));
+
+    let reply = reply_of(session, []);
+    if (reply.problem != "") {
+        if (reply.was_parsed) forget(session, [name]);
+        panic(reply.problem);
+    }
+
+    let mut known = session.prepared[0];
+    known[sql] = Prepared { name: name, columns: reply.answer.columns };
+
+    return reply.answer;
+}
+
+function forget_all(session: PostgresSession) -> null {
+    let mut names: list<string> = [];
+    for (sql, known in session.prepared[0]) names = names.append(known.name);
+    let mut prepared = session.prepared;
+    prepared[0] = {};
+    forget(session, names);
+}
+
+function forget(session: PostgresSession, names: list<string>) -> null {
+    let parts = names.map(fn(name: string) -> bytes => message("C", [bytes("S"), ended(name)]));
+    session.wire.send(join(parts + [message("S", [])]));
+    reply_of(session, []);
+}
+
+# All values go as texts, and the server knows from the query what each of them is.
+function bind(name: string, values: list<Value>) -> bytes {
+    if (len(values) > 65535) panic("a query can have 65535 values, and this one has {len(values)}");
+
+    let parts = values.flat_map(fn(value: Value) -> list<bytes> => match value {
+        Nothing => [number(-1)]
+        Whole(number) => sized("{number}")
+        Real(number) => sized(serialize(number))
+        Text(text) => sized(text)
+        Exact(text) => sized(text)
+        Moment(text) => sized(text)
+        Id(text) => sized(text)
+    });
+    let bound = message("B", [from_list([0]), ended(name), short(0), short(len(values))] + parts + [short(0)]);
+
+    return bound + message("E", [from_list([0]), number(0)]);
+}
+
+function sized(text: string) -> list<bytes> {
+    let data = bytes(text);
+
+    return [number(len(data)), data];
+}
+
+# Reads up to where the server is ready for the next query, also after an error.
+function reply_of(session: PostgresSession, known: list<string>) -> Reply {
+    let mut columns = known;
+    let mut rows: list<list<Option<string>>> = [];
+    let mut affected = 0i64;
+    let mut problem = "";
+    let mut code = "";
+    let mut was_parsed = false;
+    session.wire.expect(true);
+
+    while (true) {
+        let found = next(session.wire);
+        if (found.kind == "D") {
+            rows = rows.append(cells(found.body));
+        } else if (found.kind == "T") {
+            columns = names_in(found.body);
+        } else if (found.kind == "C") {
+            affected = count_in(text_of(found.body, 0, len(found.body) - 1));
+        } else if (found.kind == "1") {
+            was_parsed = true;
+        } else if (found.kind == "E") {
+            problem = part_named(found.body, "M");
+            code = part_named(found.body, "C");
+            # The server ends the connection after these.
+            let how = part_named(found.body, "V");
+            if (how == "FATAL" || how == "PANIC") session.wire.lost(problem);
+        } else if (found.kind == "G") {
+            session.wire.send(message("f", [ended("xorm has no COPY")]));
+        } else if (found.kind == "Z") {
+            let mut state = session.state;
+            state[0] = text_of(found.body, 0, 1);
+            session.wire.expect(false);
+            stop;
+        }
+    }
+
+    return Reply {
+        answer: Answer { columns: columns, rows: rows, affected: affected },
+        problem: problem,
+        code: code,
+        was_parsed: was_parsed
+    };
+}
+
+function cells(body: bytes) -> list<Option<string>> {
+    let mut found: list<Option<string>> = [];
+    let mut start = 2;
+    for (i in range(0i64, from_be_bytes(body, 0, 2))) {
+        let length = from_be_bytes(body, start, 4);
+        start += 4;
+        if (length == 4294967295i64) {
+            found = found.append(None);
+        } else {
+            let end = start + i32(length);
+            found = found.append(Some(text_of(body, start, end)));
+            start = end;
+        }
+    }
+
+    return found;
+}
+
+function names_in(body: bytes) -> list<string> {
+    let mut found: list<string> = [];
+    let mut start = 2;
+    for (i in range(0i64, from_be_bytes(body, 0, 2))) {
+        let end = end_of(body, start);
+        found = found.append(text_of(body, start, end));
+        # The table, the type and the size of the column come after its name.
+        start = end + 19;
+    }
+
+    return found;
+}
+
+# The number at the end of `INSERT 0 5` or `UPDATE 5`. `CREATE TABLE` has none.
+function count_in(tag: string) -> i64 {
+    let words = split(tag, " ");
+
+    return match parse_i64(words[len(words) - 1]) {
+        Some(count) => count
+        None => 0i64
+    };
+}
+
+# Postgres has `$1` and `$2` where the others have `?`. Those in quotes stay as they are, and
+# so does a query that has a `$1` already.
+export function numbered(sql: string) -> string {
+    if (!contains(sql, "?") || contains(sql, "$1")) return sql;
+
+    let mut parts: list<string> = [];
+    let mut count = 0;
+    # The quote that is open, or 0.
+    let mut quote = 0;
+    let pieces = split(sql, "?");
+    for (i in range(0, len(pieces))) {
+        let piece = pieces[i];
+        parts = parts.append(piece);
+        let data = bytes(piece);
+        for (at in range(0, len(data))) {
+            let letter = data[at];
+            if (quote == 0 && (letter == 34 || letter == 39)) {
+                quote = letter;
+            } else if (letter == quote) {
+                quote = 0;
+            }
+        }
+
+        if (i == len(pieces) - 1) skip;
+        if (quote != 0) {
+            parts = parts.append("?");
+        } else {
+            count += 1;
+            parts = parts.append("${count}");
+        }
+    }
+
+    return join_texts(parts, "");
+}
