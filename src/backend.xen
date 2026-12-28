@@ -1,0 +1,31 @@
+# The databases that xorm knows.
+export enum DbBackend {
+    Sqlite,
+    Postgres,
+    MySql
+}
+
+export function is_sqlite(backend: DbBackend) -> bool {
+    return match backend {
+        Sqlite => true
+        _ => false
+    };
+}
+
+export function is_mysql(backend: DbBackend) -> bool {
+    return match backend {
+        MySql => true
+        _ => false
+    };
+}
+
+# What a database answers.
+export struct Answer {
+    # The names of the columns, and for each row a text for every column or `None` for a null.
+    columns: list<string> = [],
+    rows: list<list<Option<string>>> = [],
+    # How many rows were changed.
+    affected: i64 = 0,
+    # The key that MySQL picked for the first new row.
+    last_id: i64 = 0
+}

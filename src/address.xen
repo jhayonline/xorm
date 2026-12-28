@@ -1,0 +1,138 @@
+grab { from_list, join as join_bytes } from "std::bytes";
+grab { from_bytes, index_of, join, lower, parse_i64, slice, split, starts_with } from "std::text";
+
+# How a connection is protected.
+export enum Protection {
+    # Not at all.
+    Off,
+    # With TLS if the server has it, whoever the server is.
+    Preferred,
+    # With TLS, whoever the server is.
+    Required,
+    # With TLS, and a certificate for this host that is trusted.
+    Checked
+}
+
+# The parts of `postgres://user:password@host:5432/shop?sslmode=require`.
+export struct Address {
+    user: string,
+    password: string,
+    host: string,
+    port: i64,
+    database: string,
+    protection: Protection = Preferred,
+    # A file with the certificates that are trusted, or nothing for those of the system.
+    certificates: string = ""
+}
+
+export function read_address(url: string, usual_port: i64) -> Address {
+    let whole = cut(url, "://")[1];
+    let halves = cut(whole, "?");
+    let places = cut(halves[0], "/");
+    # A password may have an `@` in it, and a host can't.
+    let ends = split(places[0], "@");
+    let host = ends[len(ends) - 1];
+    let account = len(ends) == 1 ? "" : slice(places[0], 0, len(places[0]) - len(host) - 1);
+    let login = cut(account, ":");
+    let server = host_and_port(host, usual_port);
+
+    let user = decoded(login[0]);
+    if (user == "") panic("the address of the database has no user: write it like `postgres://user:password@localhost/shop`");
+    let database = decoded(places[1]);
+
+    return with_options(Address {
+        user: user,
+        password: decoded(login[1]),
+        host: server[0],
+        port: server[1],
+        database: database == "" ? user : database
+    }, halves[1]);
+}
+
+# The text before and after the first `mark`. Without one, the second is empty.
+function cut(text: string, mark: string) -> tuple<string, string> {
+    return match index_of(text, mark) {
+        Some(place) => (slice(text, 0, place), slice(text, place + len(mark), len(text)))
+        None => (text, "")
+    };
+}
+
+# An address of IPv6 is in brackets: `[::1]:5432`.
+function host_and_port(text: string, usual: i64) -> tuple<string, i64> {
+    let ends = starts_with(text, "[") ? cut(slice(text, 1, len(text)), "]") : cut(text, ":");
+    let host = ends[0] == "" ? "localhost" : ends[0];
+    let digits = starts_with(ends[1], ":") ? slice(ends[1], 1, len(ends[1])) : ends[1];
+    if (digits == "") return (host, usual);
+
+    let port = match parse_i64(digits) {
+        Some(port) => port
+        None => 0i64
+    };
+    if (port < 1i64 || port > 65535i64) panic("`{digits}` isn't a port");
+
+    return (host, port);
+}
+
+export function Address::endpoint(address: Address) -> string {
+    let host = contains(address.host, ":") ? "[{address.host}]" : address.host;
+
+    return "{host}:{address.port}";
+}
+
+function with_options(address: Address, text: string) -> Address {
+    let mut next = address;
+    for (option in split(text, "&")) {
+        if (option == "") skip;
+
+        let pair = cut(option, "=");
+        let name = pair[0];
+        let value = decoded(pair[1]);
+        if (name == "sslmode" || name == "ssl-mode") {
+            next.protection = protection_of(value);
+        } else if (name == "sslrootcert" || name == "ssl-ca") {
+            next.certificates = value;
+        } else {
+            panic("xorm doesn't know the option `{name}` in the address of the database: take it out");
+        }
+    }
+
+    return next;
+}
+
+# The words of Postgres and those of MySQL.
+function protection_of(word: string) -> Protection {
+    let mode = lower(word);
+    if (mode == "disable" || mode == "disabled") return Protection::Off;
+    if (mode == "allow" || mode == "prefer" || mode == "preferred") return Protection::Preferred;
+    if (mode == "require" || mode == "required") return Protection::Required;
+    if (contains(["verify-ca", "verify-full", "verify_ca", "verify_identity"], mode)) return Protection::Checked;
+
+    panic("`{word}` isn't a way to protect a connection: use disable, prefer, require or verify-full");
+}
+
+# `%40` stands for `@`.
+function decoded(text: string) -> string {
+    if (!contains(text, "%")) return text;
+
+    let parts = split(text, "%");
+    let mut found = [bytes(parts[0])];
+    for (i in range(1, len(parts))) {
+        let part = bytes(parts[i]);
+        if (len(part) < 2) panic("the address of the database has a `%` without two digits after it: write `%25` for a `%`");
+        found = found.append(from_list([digit(part[0]) * 16 + digit(part[1])]));
+        found = found.append(bytes(slice(parts[i], 2, len(parts[i]))));
+    }
+
+    return match from_bytes(join_bytes(found)) {
+        Pass(text) => text
+        Fail(error) => text
+    };
+}
+
+function digit(letter: i32) -> i32 {
+    if (letter >= 48 && letter <= 57) return letter - 48;
+    if (letter >= 65 && letter <= 70) return letter - 55;
+    if (letter >= 97 && letter <= 102) return letter - 87;
+
+    panic("the address of the database has a `%` without two digits after it: write `%25` for a `%`");
+}
