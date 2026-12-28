@@ -1,0 +1,9 @@
+# Migrations: changes to the tables, written in Xenith and run once in each database.
+#
+#     grab { SchemaManager, Table, ColumnDef } from "xorm/migration";
+
+grab { Table, TableCreate, TableDrop, TableAlter, TableRename, TableTruncate } from "schema";
+grab { ColumnDef, Expr, Index, IndexCreate, IndexDrop, ForeignKey, ForeignKeyCreate, ForeignKeyAction } from "schema";
+grab { SchemaManager } from "manager";
+grab { Migration, Migrator, MigrationStatus } from "migrator";
+grab { run_cli } from "migrate_cli";
