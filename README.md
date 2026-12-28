@@ -9,6 +9,8 @@ written in Xenith.
 ace grab xorm
 ```
 
+It needs Xenith 0.8.12 or newer.
+
 ```xenith
 grab { Database, Table, PrimaryKey, Unique, BelongsTo } from "xorm";
 
