@@ -1,0 +1,40 @@
+grab { Database, Transaction, fetch } from "database";
+grab { DbBackend } from "backend";
+
+# Does the work in a transaction that only one program has at a time, for a whole database.
+export async function alone<R>(db: Database, work: fn(Transaction) -> Task<R>) -> R {
+    return match db.get_database_backend() {
+        # Only one can write.
+        Sqlite => await db.transaction(work)
+        Postgres => await db.transaction(async fn(tx: Transaction) -> R {
+            fetch(tx, "SELECT pg_advisory_xact_lock(8677181715311)", []);
+
+            return await work(tx);
+        })
+        MySql => await db.transaction(async fn(tx: Transaction) -> R => await locked_in_mysql(tx, work))
+    };
+}
+
+const NAME: string = "LEFT(CONCAT('xorm ', DATABASE()), 64)";
+
+# The lock belongs to the connection. A change to a table ends a transaction in MySQL, so the
+# rest is committed here, before the next one may start.
+async function locked_in_mysql<R>(tx: Transaction, work: fn(Transaction) -> Task<R>) -> R {
+    let got = match fetch(tx, "SELECT GET_LOCK({NAME}, 3600)", [])[0][0] {
+        Some(text) => text
+        None => "0"
+    };
+    if (got != "1") panic("another program has been changing this database for an hour");
+
+    try {
+        let result = await work(tx);
+        await tx.execute_unprepared("COMMIT");
+        fetch(tx, "SELECT RELEASE_LOCK({NAME})", []);
+
+        return result;
+    } catch (error) {
+        await tx.execute_unprepared("ROLLBACK");
+        fetch(tx, "SELECT RELEASE_LOCK({NAME})", []);
+        panic(error.message);
+    }
+}
