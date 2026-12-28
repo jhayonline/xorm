@@ -1,0 +1,105 @@
+grab { Condition, compared, where_sql } from "condition";
+grab { columns_of, only_key_of, table_of, quoted, place, places } from "table";
+grab { field_of, rows_of } from "row";
+grab { Value, value_of } from "value";
+grab { fetch } from "database";
+grab { name_of, id_of, FieldInfo } from "std::types";
+grab { join } from "std::text";
+
+# How two tables are connected: a row of `T` and one of `U` go together if these are equal.
+struct Ends {
+    own: FieldInfo,
+    other: FieldInfo
+}
+
+# The fields of `T` that say it belongs to a `U`.
+function links<T, U>() -> list<FieldInfo> {
+    let found = columns_of<T>().filter(fn(field: FieldInfo) -> bool => field.alias == "BelongsTo" && field.arguments[0] == id_of<U>());
+
+    if (len(found) > 1) {
+        let names = join(found.map(fn(field: FieldInfo) -> string => "`{field.name}`"), " and ");
+        panic("`{name_of<T>()}` belongs to `{name_of<U>()}` in several ways, {names}: use `filter` with the one you mean");
+    }
+
+    return found;
+}
+
+function ends<T, U>() -> Ends {
+    let children = links<U, T>();
+    if (len(children) == 1) return Ends { own: only_key_of<T>(), other: children[0] };
+
+    let parents = links<T, U>();
+    if (len(parents) == 1) return Ends { own: parents[0], other: only_key_of<U>() };
+
+    let own = name_of<T>();
+    let other = name_of<U>();
+    panic("`{own}` and `{other}` aren't connected: one needs a field that is a `BelongsTo` of the other");
+}
+
+export function related<U, T>(row: T) -> Condition<U> {
+    let ends = ends<T, U>();
+
+    return compared<U>(ends.other.name, "=", value_of(field_of(row, ends.own.name), ends.own.holds));
+}
+
+export function related_through<U, Link, T>(row: T) -> Condition<U> {
+    let near = ends<T, Link>();
+    let far = ends<Link, U>();
+    let chosen = compared<Link>(near.other.name, "=", value_of(field_of(row, near.own.name), near.own.holds));
+    let inner = "SELECT {place<Link>(far.own.name)} FROM {quoted(table_of<Link>())} WHERE {chosen.sql}";
+
+    return Condition<U> { sql: "{place<U>(far.other.name)} IN ({inner})", values: chosen.values };
+}
+
+# How many values one query asks for.
+const MOST: i32 = 1000;
+
+# Each row with all of `U` that go with it, in one more query and not one for each row.
+export function with_related<U, T, C>(rows: list<T>, db: C) -> list<tuple<T, list<U>>> {
+    let ends = ends<T, U>();
+    let keys = rows.map(fn(row: T) -> string => field_of(row, ends.own.name));
+    let groups = grouped<U, C>(ends, distinct(keys), db);
+
+    return range(0, len(rows)).map(fn(i: i32) -> tuple<T, list<U>> {
+        return (rows[i], contains(groups, keys[i]) ? groups[keys[i]] : []);
+    });
+}
+
+# Without those that are null, as nothing belongs to them.
+function distinct(keys: list<string>) -> list<string> {
+    let mut seen: map<string, bool> = {};
+    let mut found: list<string> = [];
+    for (key in keys) {
+        if (key == "null" || contains(seen, key)) skip;
+
+        seen[key] = true;
+        found = found.append(key);
+    }
+
+    return found;
+}
+
+# The rows of `U` for each key.
+function grouped<U, C>(ends: Ends, keys: list<string>, db: C) -> map<string, list<U>> {
+    let column = place<U>(ends.other.name);
+    let table = quoted(table_of<U>());
+    let mut groups: map<string, list<U>> = {};
+    for (key in keys) groups[key] = [];
+
+    let mut start = 0;
+    while (start < len(keys)) {
+        let first = start;
+        let end = first + MOST < len(keys) ? first + MOST : len(keys);
+        let values = range(first, end).map(fn(i: i32) -> Value => value_of(keys[i], ends.own.holds));
+        let marks = join(values.map(fn(value: Value) -> string => "?"), ", ");
+        let sql = "SELECT {places<U>()} FROM {table} WHERE {column} IN ({marks})";
+
+        for (item in rows_of<U>(fetch(db, sql, values))) {
+            let key = field_of(item, ends.other.name);
+            groups[key] = groups[key].append(item);
+        }
+        start = end;
+    }
+
+    return groups;
+}
