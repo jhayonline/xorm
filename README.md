@@ -53,8 +53,8 @@ The values are ordinary ones: `user.id` is an `i64`. A key that is a single whol
 | `Decimal` | `DECIMAL`, so that it is compared as a number. SQLite keeps 15 digits, and xorm refuses more |
 | a list, map or other struct | `TEXT`, with JSON |
 
-xorm doesn't make tables yet. Until it has migrations, `db.execute_unprepared("CREATE TABLE ...")`
-runs SQL as it is.
+[Migrations](#migrations) make the tables. `db.execute_unprepared("CREATE TABLE ...")` runs SQL as
+it is.
 
 ## Finding
 
@@ -124,6 +124,90 @@ await db.transaction(async fn(tx: Transaction) -> null {
 
 An error inside undoes everything. `db.begin()` gives a transaction too, for you to end with
 `commit()` or `rollback()`.
+
+## Migrations
+
+A migration is a file with a change to the tables, and how to take it back. They look as in
+SeaORM. [ace](https://github.com/jhayonline/ace) makes one and runs it:
+
+```sh
+ace migrate generate create_products
+ace migrate
+```
+
+```xenith
+grab { SchemaManager, Table, ColumnDef, ForeignKey, ForeignKeyAction } from "xorm/migration";
+
+enum Products {
+    Table,
+    Id,
+    CategoryId,
+    Price
+}
+
+enum Categories {
+    Table,
+    Id
+}
+
+export async function up(m: SchemaManager) -> null {
+    await m.create_table(
+        Table::create()
+            .table(Products::Table)
+            .if_not_exists()
+            .col(ColumnDef::new(Products::Id).uuid().not_null().primary_key())
+            .col(ColumnDef::new(Products::CategoryId).big_integer().not_null())
+            .col(ColumnDef::new(Products::Price).decimal().not_null())
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_products_category")
+                    .from(Products::Table, Products::CategoryId)
+                    .to(Categories::Table, Categories::Id)
+                    .on_delete(ForeignKeyAction::Cascade)
+            )
+    );
+}
+
+export async function down(m: SchemaManager) -> null {
+    await m.drop_table(Table::drop().table(Products::Table));
+}
+```
+
+The names come from the enum: `Products::Table` is `products` and `Products::CategoryId` is
+`category_id`.
+
+| Command | What it does |
+|---|---|
+| `ace migrate`, `ace migrate up [n]` | runs those that haven't run yet, or the next `n` |
+| `ace migrate down [n]` | takes back the last one, or the last `n` |
+| `ace migrate status` | lists them |
+| `ace migrate fresh` | **drops every table with its rows**, and runs all |
+| `ace migrate reset`, `ace migrate refresh` | takes back all, and with `refresh` runs them again |
+
+The address comes from `DATABASE_URL`, in the environment or in a file `.env` in the project:
+`DATABASE_URL=sqlite://shop.db`.
+
+- The manager has `create_table`, `alter_table`, `rename_table`, `drop_table`, `truncate_table`,
+  `create_index`, `drop_index`, `has_table` and `has_column`. `m.get_connection()` is for queries
+  and SQL of your own.
+- Columns are `uuid`, `string`, `string_len`, `text`, `small_integer`, `integer`, `big_integer`,
+  `float`, `double`, `decimal`, `decimal_len`, `boolean`, `date`, `date_time`,
+  `timestamp_with_time_zone` or `json`, and can be `not_null`, `primary_key`, `auto_increment`,
+  `unique_key` and have a `default`, such as `Expr::current_timestamp()`.
+- A migration that fails leaves nothing behind.
+- If several servers start at once, each migration still runs once.
+- A file that changed after it ran stops `ace migrate up`, because databases would differ. Comments
+  may change.
+
+A program can run them when it starts. Add `migration = { path = "migration" }` to its
+dependencies:
+
+```xenith
+grab { Migrator } from "xorm/migration";
+grab { migrations } from "migration";
+
+await Migrator::up(db, migrations(), None);
+```
 
 ## Connections
 
