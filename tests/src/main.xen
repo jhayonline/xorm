@@ -1,5 +1,7 @@
-grab { Database, ConnectOptions, Transaction, Condition, not } from "xorm";
+grab { Database, ConnectOptions, Transaction, Condition, Table, PrimaryKey, BelongsTo, not } from "xorm";
 grab { Address, Category, Message, Post, PostTag, Product, Seat, Tag, User, memory, with_tables } from "entities";
+grab { Migration, MigrationStatus, Migrator, SchemaManager } from "xorm/migration";
+grab { migrations, broken } from "migrations";
 grab { Decimal } from "std::decimal";
 grab { Uuid } from "std::uuid";
 grab { DateTime, sleep_millis } from "std::time";
@@ -272,7 +274,72 @@ async function connecting() -> null {
     await fails("a column that isn't there", async fn() -> null { await User::find().all(tx); }, "no such column: users.email");
 }
 
+struct Shelf {
+    table: Table = "categories",
+    id: PrimaryKey<i64> = 0,
+    name: string
+}
+
+struct Item {
+    table: Table = "products",
+    id: PrimaryKey<Uuid>,
+    category_id: BelongsTo<Shelf>,
+    name: string,
+    price: Decimal,
+    is_active: bool,
+    created_at: DateTime,
+    in_stock: i32
+}
+
+async function migrating() -> null {
+    let db = await Database::connect("sqlite::memory:");
+    let all = migrations();
+    check("one step", "{await Migrator::up(db, all, Some(1))}", "1");
+    let status = await Migrator::status(db, all);
+    check("status", join(status.map(fn(item: MigrationStatus) -> string => item.applied ? "applied" : "pending"), " "), "applied pending pending");
+    check("the rest", "{await Migrator::up(db, all, None)} {await Migrator::up(db, all, None)}", "2 0");
+
+    # Entities fit the tables, and the defaults are values that xorm can read.
+    let shelf = await Shelf { name: "tea" }.insert(db);
+    await db.execute_unprepared("INSERT INTO products (id, category_id, price) VALUES ('936da01f-9abd-4d9d-80c7-02af85c822a8', 1, 12.50)");
+    let items = await shelf.find_related<Item>().filter(Item::created_at.lte(DateTime::now())).all(db);
+    let item = items[0];
+    check("defaults", "{item.name} {item.price} {item.is_active} {item.in_stock} {DateTime::now().seconds_since(item.created_at) < 5i64}", "it's new 12.5 true 0 true");
+    await fails("a unique column", async fn() -> null { await Shelf { name: "tea" }.insert(db); }, "UNIQUE constraint failed: categories.name");
+    await shelf.delete(db);
+    check("cascade", "{await Item::find().count(db)}", "0");
+
+    # A migration that fails leaves nothing behind.
+    await fails("a mistake", async fn() -> null { await Migrator::up(db, all.append(broken()), None); }, "m20260104_000000_broken: no such table: nowhere. Nothing of it was kept");
+    await fails("nothing was kept", async fn() -> null { await db.execute_unprepared("SELECT * FROM half"); }, "no such table: half");
+    await fails("a file that is gone", async fn() -> null { await Migrator::up(db, [all[0]], None); }, "`m20260102_000000_add_stock` ran in this database, but its file is missing");
+    await fails("twice", async fn() -> null { await Migrator::up(db, all.append(all[0]), None); }, "the migration `m20260101_000000_create_products` is there twice");
+
+    check("down", "{await Migrator::down(db, all, Some(1))} {await Migrator::down(db, all, None)}", "1 2");
+    check("up again", "{await Migrator::up(db, all, None)}", "3");
+    await Shelf { name: "tea" }.insert(db);
+    await db.execute_unprepared("INSERT INTO products (id, category_id, price) VALUES ('a', 1, 1)");
+    check("fresh", "{await Migrator::fresh(db, all)} {await Shelf::find().count(db)}", "3 0");
+}
+
+# Several servers that start at once.
+async function migrating_together() -> null {
+    let path = "target/together.db";
+    for (end in ["", "-wal", "-shm"]) delete_file(path + end);
+    let first = await Database::connect("sqlite://{path}");
+    let second = await Database::connect("sqlite://{path}");
+
+    let tasks = [Migrator::up(first, migrations(), None), Migrator::up(second, migrations(), None), Migrator::up(first, migrations(), None)];
+    for (task in tasks) await task;
+    let status = await Migrator::status(second, migrations());
+    check("each ran once", "{len(status.filter(fn(item: MigrationStatus) -> bool => item.applied))}", "3");
+    await first.close();
+    await second.close();
+}
+
 async function main() -> i32 {
+    await migrating();
+    await migrating_together();
     await saving();
     await finding();
     await changing_many();

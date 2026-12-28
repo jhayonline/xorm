@@ -1,0 +1,113 @@
+grab { SchemaManager, Migration, Table, ColumnDef, ForeignKey, ForeignKeyAction, Index, Expr } from "xorm/migration";
+
+enum Categories {
+    Table,
+    Id,
+    Name
+}
+
+enum Products {
+    Table,
+    Id,
+    CategoryId,
+    Name,
+    Price,
+    IsActive,
+    CreatedAt,
+    Stock,
+    InStock
+}
+
+enum Prices {
+    Table,
+    ProductId,
+    Country,
+    Price
+}
+
+async function up_products(m: SchemaManager) -> null {
+    await m.create_table(
+        Table::create()
+            .table(Categories::Table)
+            .if_not_exists()
+            .col(ColumnDef::new(Categories::Id).big_integer().not_null().auto_increment().primary_key())
+            .col(ColumnDef::new(Categories::Name).string().not_null().unique_key())
+    );
+    await m.create_table(
+        Table::create()
+            .table(Products::Table)
+            .if_not_exists()
+            .col(ColumnDef::new(Products::Id).uuid().not_null().primary_key())
+            .col(ColumnDef::new(Products::CategoryId).big_integer().not_null())
+            .col(ColumnDef::new(Products::Name).string_len(80).not_null().default("it's new"))
+            .col(ColumnDef::new(Products::Price).decimal_len(12, 2).not_null())
+            .col(ColumnDef::new(Products::IsActive).boolean().not_null().default(true))
+            .col(ColumnDef::new(Products::CreatedAt).timestamp_with_time_zone().not_null().default(Expr::current_timestamp()))
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_products_category")
+                    .from(Products::Table, Products::CategoryId)
+                    .to(Categories::Table, Categories::Id)
+                    .on_delete(ForeignKeyAction::Cascade)
+                    .on_update(ForeignKeyAction::NoAction)
+            )
+    );
+}
+
+async function down_products(m: SchemaManager) -> null {
+    await m.drop_table(Table::drop().table(Products::Table));
+    await m.drop_table(Table::drop().table(Categories::Table));
+}
+
+async function up_stock(m: SchemaManager) -> null {
+    await m.alter_table(
+        Table::alter()
+            .table(Products::Table)
+            .add_column(ColumnDef::new(Products::Stock).integer().not_null().default(0))
+            .rename_column(Products::Stock, Products::InStock)
+    );
+    await m.create_index(Index::create().name("idx_products_name").table(Products::Table).col(Products::Name).col(Products::Price).unique());
+}
+
+async function down_stock(m: SchemaManager) -> null {
+    await m.drop_index(Index::drop().name("idx_products_name"));
+    await m.alter_table(Table::alter().table(Products::Table).drop_column(Products::InStock));
+}
+
+async function up_prices(m: SchemaManager) -> null {
+    await m.create_table(
+        Table::create()
+            .table(Prices::Table)
+            .col(ColumnDef::new(Prices::ProductId).uuid().not_null())
+            .col(ColumnDef::new(Prices::Country).string().not_null())
+            .col(ColumnDef::new(Prices::Price).decimal())
+            .primary_key(Index::create().col(Prices::ProductId).col(Prices::Country))
+    );
+    if (await m.has_column(Products::Table, "nothing")) panic("no such column");
+    if (!await m.has_column(Products::Table, Products::InStock)) panic("the column is missing");
+}
+
+async function down_prices(m: SchemaManager) -> null {
+    await m.drop_table(Table::drop().table(Prices::Table).if_exists());
+}
+
+async function up_broken(m: SchemaManager) -> null {
+    await m.create_table(Table::create().table("half").col(ColumnDef::new("id").integer()));
+    await m.drop_table(Table::drop().table("nowhere"));
+}
+
+async function down_broken(m: SchemaManager) -> null {
+    await m.drop_table(Table::drop().table("half"));
+}
+
+export function migrations() -> list<Migration> {
+    return [
+        Migration { name: "m20260101_000000_create_products", up: up_products, down: down_products },
+        Migration { name: "m20260102_000000_add_stock", up: up_stock, down: down_stock },
+        Migration { name: "m20260103_000000_create_prices", up: up_prices, down: down_prices }
+    ];
+}
+
+export function broken() -> Migration {
+    return Migration { name: "m20260104_000000_broken", up: up_broken, down: down_broken };
+}
