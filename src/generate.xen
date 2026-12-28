@@ -1,0 +1,269 @@
+grab { ColumnInfo, TableInfo, tables_in } from "tables";
+grab { ConnectOptions, Database } from "database";
+grab { database_url } from "settings";
+grab { args } from "std::env";
+grab { exists, read, write } from "std::fs";
+grab { write_stderr } from "std::io";
+grab { ends_with, join, lower, slice, split, starts_with, upper } from "std::text";
+
+# The program that `ace generate entity` starts in the folder of the project. It writes a
+# struct for every table of the database into a file.
+export async function run_cli() -> i32 {
+    try {
+        let words = args();
+        await write_entities(len(words) > 1 ? words[1] : "src/entities.xen");
+    } catch (error) {
+        write_stderr("error: {error.message}\n");
+        return 1;
+    }
+
+    return 0;
+}
+
+const MARK: string = "# Written by `ace generate entity`";
+
+async function write_entities(path: string) -> null {
+    let before = exists(path) ? text_in(path) : MARK;
+    if (!starts_with(before, MARK)) panic("`{path}` isn't a file that this command wrote, so it stays as it is: move it, or say where to write, as in `ace generate entity src/tables.xen`");
+
+    let db = await Database::connect_with(ConnectOptions { url: database_url(), max_connections: 1 });
+    let tables = await tables_in(db);
+    await db.close();
+    if (len(tables) == 0) panic("the database has no tables");
+
+    let problem = match write(path, entities_for(tables)) {
+        Pass(done) => ""
+        Fail(error) => error.message
+    };
+    if (problem != "") panic("{path}: {problem}");
+    echo("Wrote {path}, with {len(tables.filter(has_key))} of {len(tables)} tables.");
+}
+
+function text_in(path: string) -> string {
+    return match read(path) {
+        Pass(text) => text
+        # Not a file that this command wrote, whatever is in it.
+        Fail(error) => ""
+    };
+}
+
+# --- Names ---
+
+# Names that the file has already, or that a program would mix up.
+const TAKEN: list<string> = ["Table", "PrimaryKey", "Unique", "BelongsTo", "Database", "Value", "Decimal", "Uuid", "DateTime", "Option", "Outcome", "Task", "Field"];
+# Words that don't follow the rules below.
+const ODD: map<string, string> = {
+    "people": "person",
+    "children": "child",
+    "men": "man",
+    "women": "woman",
+    "movies": "movie",
+    "cookies": "cookie",
+    "series": "series",
+    "news": "news",
+    "bonus": "bonus",
+    "caches": "cache",
+    "axes": "axis",
+    "indices": "index"
+};
+
+# One of `users` is a `user`.
+export function singular(word: string) -> string {
+    if (contains(ODD, word)) return ODD[word];
+    if (len(word) < 4 || !ends_with(word, "s")) return word;
+    if (ends_with(word, "ss") || ends_with(word, "us") || ends_with(word, "is")) return word;
+
+    let short = slice(word, 0, len(word) - 1);
+    let shorter = slice(word, 0, len(word) - 2);
+    if (ends_with(word, "ies") && len(word) > 4) return slice(word, 0, len(word) - 3) + "y";
+    for (end in ["sses", "shes", "ches", "xes", "tuses", "nuses", "ruses"]) if (ends_with(word, end)) return shorter;
+
+    return short;
+}
+
+const LETTERS: string = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+
+function is_name(text: string) -> bool {
+    for (i in range(0, len(text))) {
+        let letter = slice(text, i, i + 1);
+        if (!contains(LETTERS, letter) && (i == 0 || !contains("0123456789", letter))) return false;
+    }
+
+    return text != "";
+}
+
+# `order_items` is `OrderItems`. What can't be in a name parts words.
+function camel(name: string) -> string {
+    let mut found = "";
+    let mut starts = true;
+    for (i in range(0, len(name))) {
+        let letter = slice(name, i, i + 1);
+        if (letter == "_" || !contains(LETTERS + "0123456789", letter)) {
+            starts = true;
+            skip;
+        }
+        found = found + (starts ? upper(letter) : letter);
+        starts = false;
+    }
+
+    return found == "" || contains("0123456789", slice(found, 0, 1)) ? "T" + found : found;
+}
+
+function struct_name(table: string) -> string {
+    let words = split(table, "_");
+    let last = words[len(words) - 1];
+
+    return camel(slice(table, 0, len(table) - len(last)) + singular(last));
+}
+
+# A name for `wanted` that nothing else has.
+function free_name(wanted: string, taken: list<string>) -> string {
+    if (!contains(taken, wanted)) return wanted;
+
+    let mut number = 2;
+    while (contains(taken, "{wanted}{number}")) number += 1;
+
+    return "{wanted}{number}";
+}
+
+# --- The file ---
+
+function has_key(table: TableInfo) -> bool {
+    return len(table.columns.filter(fn(column: ColumnInfo) -> bool => column.is_key && can_be_field(column))) > 0;
+}
+
+function can_be_field(column: ColumnInfo) -> bool {
+    return is_name(column.name) && column.kind != "" && !column.is_worked_out;
+}
+
+export function entities_for(tables: list<TableInfo>) -> string {
+    let mut taken = TAKEN;
+    let mut names: map<string, string> = {};
+    for (table in tables) {
+        if (!has_key(table)) skip;
+
+        let name = free_name(struct_name(table.name), taken);
+        names[table.name] = name;
+        taken = taken.append(name);
+    }
+
+    let mut enums: map<string, string> = {};
+    let mut parts: list<string> = [];
+    let mut left: list<string> = [];
+    for (table in tables) {
+        if (!contains(names, table.name)) {
+            left = left.append("# `{table.name}` has no primary key, so it has no entity here.\n");
+            skip;
+        }
+
+        for (column in table.columns) {
+            let key = serialize(column.words);
+            if (!is_enum(column) || contains(enums, key)) skip;
+
+            let name = free_name(enum_name(names[table.name], column), taken);
+            enums[key] = name;
+            taken = taken.append(name);
+            parts = parts.append(enum_source(name, column.words));
+        }
+        parts = parts.append(struct_source(table, tables, names, enums));
+    }
+
+    let body = join(parts + (len(left) == 0 ? [] : [join(left, "")]), "\n");
+    return "{MARK} from the tables of the database, which it reads again\n# the next time: make a file of your own for functions that belong to these.\n\n{imports(body)}\n{body}";
+}
+
+function imports(body: string) -> string {
+    let marks = ["PrimaryKey", "Unique", "BelongsTo"].filter(fn(name: string) -> bool => contains(body, name + "<"));
+    let names = join(["Table"] + marks, ", ");
+    let mut lines = "grab {{ {names} }} from \"xorm\";\n";
+    if (has_type(body, "Decimal")) lines = lines + "grab {{ Decimal }} from \"std::decimal\";\n";
+    if (has_type(body, "Uuid")) lines = lines + "grab {{ Uuid }} from \"std::uuid\";\n";
+    if (has_type(body, "DateTime")) lines = lines + "grab {{ DateTime }} from \"std::time\";\n";
+
+    return lines;
+}
+
+# Whether a field has the type, alone or as in `Option<Uuid>`.
+function has_type(body: string, name: string) -> bool {
+    return contains(body, ": " + name) || contains(body, "<" + name + ">");
+}
+
+# --- Enums ---
+
+# Only words that are names as Xenith writes them, because they are what gets saved.
+function is_enum(column: ColumnInfo) -> bool {
+    let odd = column.words.filter(fn(word: string) -> bool => !is_name(word) || lower(slice(word, 0, 1)) == slice(word, 0, 1));
+
+    return can_be_field(column) && len(column.words) > 0 && len(odd) == 0;
+}
+
+# A type in Postgres has a name. In MySQL it is the column of a table.
+function enum_name(owner: string, column: ColumnInfo) -> string {
+    return contains(column.written, "(") ? owner + camel(column.name) : camel(column.written);
+}
+
+function enum_source(name: string, words: list<string>) -> string {
+    let inside = join(words.map(fn(word: string) -> string => "    " + word), ",\n");
+
+    return "export enum {name} {{\n{inside}\n}}\n";
+}
+
+# --- Structs ---
+
+function struct_source(table: TableInfo, tables: list<TableInfo>, names: map<string, string>, enums: map<string, string>) -> string {
+    let own = table.columns.map(fn(column: ColumnInfo) -> string => column.name);
+    let first = "    " + free_name("table", own) + ": Table = " + serialize(table.name);
+    let columns = table.columns.filter(can_be_field);
+    let fields = columns.map(fn(column: ColumnInfo) -> string => field_source(table, column, tables, names, enums));
+    let missing = table.columns.filter(fn(column: ColumnInfo) -> bool => !can_be_field(column)).map(why_missing);
+    let above = join(missing, "");
+    let inside = join([first] + fields, ",\n");
+
+    return "{above}export struct {names[table.name]} {{\n{inside}\n}}\n";
+}
+
+function why_missing(column: ColumnInfo) -> string {
+    let reason = column.is_worked_out ? "because the database works it out"
+        : is_name(column.name) ? "because Xenith has no type for `{column.written}`"
+        : "because a field can't have the name";
+
+    return "# Without `{column.name}`, {reason}.\n";
+}
+
+function field_source(table: TableInfo, column: ColumnInfo, tables: list<TableInfo>, names: map<string, string>, enums: map<string, string>) -> string {
+    let mut kind = is_enum(column) ? enums[serialize(column.words)] : column.kind;
+    if (column.parent != "" && contains(names, column.parent) && !goes_round(table, column, tables)) kind = "BelongsTo<{names[column.parent]}>";
+    if (column.is_unique && !column.is_key) kind = "Unique<{kind}>";
+    if (column.is_key) kind = "PrimaryKey<{kind}>";
+
+    let keys = table.columns.filter(fn(item: ColumnInfo) -> bool => item.is_key);
+    let is_new = column.is_key && column.is_picked && column.parent == "" && len(keys) == 1;
+    let otherwise = is_new ? " = 0" : !column.is_required ? " = None" : "";
+    let whole = column.is_required ? kind : "Option<{kind}>";
+
+    return "{note_for(column)}    {column.name}: {whole}{otherwise}";
+}
+
+# Whether the type of a key would be that of itself, through the keys of other tables.
+function goes_round(table: TableInfo, column: ColumnInfo, tables: list<TableInfo>) -> bool {
+    let mut at = column;
+    if (!at.is_key) return false;
+
+    for (step in tables) {
+        if (at.parent == "") return false;
+        if (at.parent == table.name) return true;
+
+        let parent = at.parent;
+        let next = tables.filter(fn(item: TableInfo) -> bool => item.name == parent)[0];
+        at = next.columns.filter(fn(item: ColumnInfo) -> bool => item.is_key)[0];
+    }
+
+    return true;
+}
+
+function note_for(column: ColumnInfo) -> string {
+    if (contains(lower(column.written), "json")) return "    # JSON: a struct, list or map with the same fields can take the place of `string`.\n";
+    if (len(column.words) > 0 && !is_enum(column)) return "    # One of: " + join(column.words, ", ") + "\n";
+
+    return "";
+}
