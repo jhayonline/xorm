@@ -1,0 +1,341 @@
+# The SQL for the changes in `schema`, as each database wants it.
+
+grab { ColumnDef, ColumnType, Default, ForeignKeyAction, ForeignKeyCreate, ForeignKeyDrop, IndexCreate, IndexDrop, TableAlter, TableChange, TableCreate, TableDrop, TableRename, TableTruncate } from "schema";
+grab { DbBackend, is_sqlite } from "backend";
+grab { Value } from "value";
+grab { quoted } from "table";
+grab { join, replace } from "std::text";
+
+# --- Columns ---
+
+function type_sql(kind: ColumnType, backend: DbBackend) -> string {
+    return match backend {
+        Sqlite => sqlite_type(kind)
+        Postgres => postgres_type(kind)
+        MySql => mysql_type(kind)
+    };
+}
+
+function sqlite_type(kind: ColumnType) -> string {
+    return match kind {
+        SmallInteger => "INTEGER"
+        Integer => "INTEGER"
+        BigInteger => "INTEGER"
+        Float => "REAL"
+        Double => "REAL"
+        Decimal => "DECIMAL"
+        DecimalLen(size) => "DECIMAL({size})"
+        Boolean => "BOOLEAN"
+        _ => "TEXT"
+    };
+}
+
+function postgres_type(kind: ColumnType) -> string {
+    return match kind {
+        Uuid => "uuid"
+        String => "varchar"
+        StringLen(most) => "varchar({most})"
+        Text => "text"
+        SmallInteger => "smallint"
+        Integer => "integer"
+        BigInteger => "bigint"
+        Float => "real"
+        Double => "double precision"
+        Decimal => "numeric"
+        DecimalLen(size) => "numeric({size})"
+        Boolean => "boolean"
+        Date => "date"
+        DateTime => "timestamp"
+        TimestampWithTimeZone => "timestamptz"
+        Json => "json"
+        JsonBinary => "jsonb"
+    };
+}
+
+function mysql_type(kind: ColumnType) -> string {
+    return match kind {
+        Uuid => "BINARY(16)"
+        String => "VARCHAR(255)"
+        StringLen(most) => "VARCHAR({most})"
+        Text => "TEXT"
+        SmallInteger => "SMALLINT"
+        Integer => "INT"
+        BigInteger => "BIGINT"
+        Float => "FLOAT"
+        Double => "DOUBLE"
+        # Without a size, MySQL would keep no digits after the point.
+        Decimal => "DECIMAL(38, 10)"
+        DecimalLen(size) => "DECIMAL({size})"
+        Boolean => "BOOLEAN"
+        Date => "DATE"
+        # Without the 6 it would round to seconds.
+        DateTime => "DATETIME(6)"
+        TimestampWithTimeZone => "DATETIME(6)"
+        Json => "JSON"
+        JsonBinary => "JSON"
+    };
+}
+
+function text_literal(text: string, backend: DbBackend) -> string {
+    # In MySQL, a `\` gives the next letter a meaning.
+    let safe = match backend {
+        MySql => replace(text, "\\", "\\\\")
+        _ => text
+    };
+
+    return "'" + replace(safe, "'", "''") + "'";
+}
+
+function is_boolean(kind: ColumnType) -> bool {
+    return match kind {
+        Boolean => true
+        _ => false
+    };
+}
+
+function is_date(kind: ColumnType) -> bool {
+    return match kind {
+        Date => true
+        _ => false
+    };
+}
+
+# The columns that only take a default in parentheses in MySQL.
+function is_long(kind: ColumnType) -> bool {
+    return match kind {
+        Text => true
+        Json => true
+        JsonBinary => true
+        _ => false
+    };
+}
+
+function literal(value: Value, kind: ColumnType, backend: DbBackend) -> string {
+    return match value {
+        Nothing => "NULL"
+        Whole(number) => whole_literal(number, kind)
+        Real(number) => serialize(number)
+        Text(text) => text_literal(text, backend)
+        Exact(text) => text
+        Moment(text) => match backend {
+            MySql => text_literal(replace(replace(text, "T", " "), "Z", ""), backend)
+            _ => text_literal(text, backend)
+        }
+        Id(text) => match backend {
+            MySql => "X" + text_literal(replace(text, "-", ""), backend)
+            _ => text_literal(text, backend)
+        }
+    };
+}
+
+function whole_literal(number: i64, kind: ColumnType) -> string {
+    if (!is_boolean(kind)) return "{number}";
+
+    return number == 0i64 ? "FALSE" : "TRUE";
+}
+
+function now_sql(kind: ColumnType, backend: DbBackend) -> string {
+    if (is_date(kind)) return "(CURRENT_DATE)";
+
+    return match backend {
+        # As xorm writes dates itself, so that they can be compared.
+        Sqlite => "(strftime('%Y-%m-%dT%H:%M:%f000Z', 'now'))"
+        Postgres => "CURRENT_TIMESTAMP"
+        MySql => "CURRENT_TIMESTAMP(6)"
+    };
+}
+
+function default_value(column: ColumnDef, backend: DbBackend) -> string {
+    return match column.otherwise {
+        Nothing => ""
+        Constant(value) => is_long(column.kind) ? "(" + literal(value, column.kind, backend) + ")" : literal(value, column.kind, backend)
+        Now => now_sql(column.kind, backend)
+    };
+}
+
+function column_sql(column: ColumnDef, backend: DbBackend) -> string {
+    let mut sql = "{quoted(column.name)} {type_sql(column.kind, backend)}";
+    # A key can be null in SQLite if nobody says otherwise.
+    if (column.is_required || column.is_key) sql = sql + " NOT NULL";
+    let otherwise = default_value(column, backend);
+    if (otherwise != "") sql = sql + " DEFAULT " + otherwise;
+
+    let counts = match backend {
+        Sqlite => ""
+        Postgres => " GENERATED BY DEFAULT AS IDENTITY"
+        MySql => " AUTO_INCREMENT"
+    };
+    if (column.counts_up) sql = sql + counts;
+    if (column.is_key) sql = sql + " PRIMARY KEY";
+    if (column.counts_up && counts == "") sql = sql + " AUTOINCREMENT";
+    if (column.is_unique) sql = sql + " UNIQUE";
+
+    return sql;
+}
+
+# --- Foreign keys ---
+
+function action_sql(when: string, action: Option<ForeignKeyAction>) -> string {
+    return match action {
+        Some(action) => " ON {when} " + action_name(action)
+        None => ""
+    };
+}
+
+function action_name(action: ForeignKeyAction) -> string {
+    return match action {
+        Restrict => "RESTRICT"
+        Cascade => "CASCADE"
+        SetNull => "SET NULL"
+        NoAction => "NO ACTION"
+        SetDefault => "SET DEFAULT"
+    };
+}
+
+function foreign_key_sql(table: string, key: ForeignKeyCreate) -> string {
+    if (key.from_column == "" || key.to_table == "") panic("a foreign key of `{table}` needs `from` and `to`");
+    if (key.from_table != table) panic("a foreign key of `{table}` comes from `{key.from_table}`");
+
+    let name = key.name == "" ? "" : "CONSTRAINT {quoted(key.name)} ";
+    let target = "{quoted(key.to_table)} ({quoted(key.to_column)})";
+    let actions = action_sql("DELETE", key.delete) + action_sql("UPDATE", key.update);
+
+    return "{name}FOREIGN KEY ({quoted(key.from_column)}) REFERENCES {target}{actions}";
+}
+
+function refuse_in_sqlite(what: string, backend: DbBackend) -> null {
+    if (is_sqlite(backend)) panic("SQLite can't {what}: make a new table, copy the rows, and drop the old one");
+}
+
+export function create_foreign_key_sql(key: ForeignKeyCreate, backend: DbBackend) -> string {
+    refuse_in_sqlite("add a foreign key to a table that is there", backend);
+    check_name(key.from_table, "the table of a foreign key");
+
+    return "ALTER TABLE {quoted(key.from_table)} ADD {foreign_key_sql(key.from_table, key)}";
+}
+
+export function drop_foreign_key_sql(key: ForeignKeyDrop, backend: DbBackend) -> string {
+    refuse_in_sqlite("drop a foreign key", backend);
+    check_name(key.table, "the table of a foreign key");
+    if (key.name == "") panic("the foreign key to drop has no name: say it with `name(...)`");
+
+    let what = match backend {
+        MySql => "FOREIGN KEY"
+        _ => "CONSTRAINT"
+    };
+    return "ALTER TABLE {quoted(key.table)} DROP {what} {quoted(key.name)}";
+}
+
+# --- Tables ---
+
+function all_quoted(names: list<string>) -> string {
+    return join(names.map(quoted), ", ");
+}
+
+function check_name(name: string, what: string) -> null {
+    if (name == "") panic("{what} has no name: say it with `table(...)`");
+}
+
+export function create_table_sql(create: TableCreate, backend: DbBackend) -> string {
+    check_name(create.name, "a new table");
+    if (len(create.columns) == 0) panic("the new table `{create.name}` has no columns");
+
+    let mut parts = create.columns.map(fn(column: ColumnDef) -> string => column_sql(column, backend));
+    if (len(create.key) > 0) parts = parts.append("PRIMARY KEY ({all_quoted(create.key)})");
+    for (key in create.foreign_keys) parts = parts.append(foreign_key_sql(create.name, key));
+
+    let exists = create.can_exist ? "IF NOT EXISTS " : "";
+    let inside = join(parts, ", ");
+    return "CREATE TABLE {exists}{quoted(create.name)} ({inside})";
+}
+
+export function drop_table_sql(drop: TableDrop) -> string {
+    check_name(drop.name, "the table to drop");
+    let exists = drop.can_miss ? "IF EXISTS " : "";
+
+    return "DROP TABLE {exists}{quoted(drop.name)}";
+}
+
+# One change at a time, as SQLite takes no more.
+export function alter_table_sql(alter: TableAlter, backend: DbBackend) -> list<string> {
+    check_name(alter.name, "the table to change");
+    if (len(alter.changes) == 0) panic("`{alter.name}` has nothing to change");
+
+    let start = "ALTER TABLE {quoted(alter.name)} ";
+    return alter.changes.flat_map(fn(change: TableChange) -> list<string> => change_sql(change, backend)).map(fn(change: string) -> string => start + change);
+}
+
+function change_sql(change: TableChange, backend: DbBackend) -> list<string> {
+    return match change {
+        Add(column) => ["ADD COLUMN " + column_sql(column, backend)]
+        Modify(column) => modify_sql(column, backend)
+        Drop(name) => ["DROP COLUMN " + quoted(name)]
+        Rename(names) => ["RENAME COLUMN {quoted(names.before)} TO {quoted(names.after)}"]
+    };
+}
+
+function modify_sql(column: ColumnDef, backend: DbBackend) -> list<string> {
+    refuse_in_sqlite("change a column", backend);
+
+    let name = quoted(column.name);
+    let kind = type_sql(column.kind, backend);
+    let otherwise = default_value(column, backend);
+    let nulls = column.is_required ? "SET NOT NULL" : "DROP NOT NULL";
+    return match backend {
+        MySql => ["MODIFY COLUMN " + column_sql(column, backend)]
+        # The old default may not fit the new type.
+        _ => [
+            "ALTER COLUMN {name} DROP DEFAULT",
+            "ALTER COLUMN {name} TYPE {kind} USING {name}::{kind}",
+            "ALTER COLUMN {name} {nulls}"
+        ] + (otherwise == "" ? [] : ["ALTER COLUMN {name} SET DEFAULT {otherwise}"])
+    };
+}
+
+export function rename_table_sql(rename: TableRename) -> string {
+    check_name(rename.before, "the table to rename");
+
+    return "ALTER TABLE {quoted(rename.before)} RENAME TO {quoted(rename.after)}";
+}
+
+export function truncate_table_sql(truncate: TableTruncate, backend: DbBackend) -> string {
+    check_name(truncate.name, "the table to empty");
+    let start = match backend {
+        Sqlite => "DELETE FROM"
+        _ => "TRUNCATE TABLE"
+    };
+
+    return "{start} {quoted(truncate.name)}";
+}
+
+# --- Indexes ---
+
+# MySQL doesn't know `IF NOT EXISTS` here, so the manager looks for itself.
+export function create_index_sql(index: IndexCreate, backend: DbBackend) -> string {
+    check_name(index.table, "the table of an index");
+    if (index.name == "") panic("an index of `{index.table}` has no name: say it with `name(...)`");
+    if (len(index.columns) == 0) panic("the index `{index.name}` has no columns");
+
+    let unique = index.is_unique ? "UNIQUE " : "";
+    let exists = match backend {
+        MySql => ""
+        _ => index.can_exist ? "IF NOT EXISTS " : ""
+    };
+    return "CREATE {unique}INDEX {exists}{quoted(index.name)} ON {quoted(index.table)} ({all_quoted(index.columns)})";
+}
+
+export function drop_index_sql(index: IndexDrop, backend: DbBackend) -> string {
+    if (index.name == "") panic("the index to drop has no name: say it with `name(...)`");
+    let exists = index.can_miss ? "IF EXISTS " : "";
+
+    return match backend {
+        MySql => "DROP INDEX {quoted(index.name)} ON {quoted(index_table(index))}"
+        _ => "DROP INDEX {exists}{quoted(index.name)}"
+    };
+}
+
+export function index_table(index: IndexDrop) -> string {
+    if (index.table == "") panic("MySQL has to know which table the index `{index.name}` is on: say it with `table(...)`");
+
+    return index.table;
+}

@@ -1,158 +1,92 @@
-# The SQL that SQLite wants for the changes in `schema`.
-
-grab { ColumnDef, ColumnType, Default, ForeignKeyAction, ForeignKeyCreate, IndexCreate, IndexDrop, TableAlter, TableChange, TableCreate, TableDrop, TableRename, TableTruncate } from "schema";
+grab { Answer } from "backend";
 grab { Value } from "value";
-grab { quoted } from "table";
-grab { join, replace } from "std::text";
+grab { open, execute, prepare, bind_i64, bind_float, bind_string, bind_null, step, column_count, column_name, column_is_null, column_string, finalize } from "std::db";
+grab { parse_i64, replace } from "std::text";
 
-function type_sql(kind: ColumnType) -> string {
-    return match kind {
-        Uuid => "TEXT"
-        String => "TEXT"
-        StringLen(most) => "TEXT"
-        Text => "TEXT"
-        SmallInteger => "INTEGER"
-        Integer => "INTEGER"
-        BigInteger => "INTEGER"
-        Float => "REAL"
-        Double => "REAL"
-        Decimal => "DECIMAL"
-        DecimalLen(size) => "DECIMAL({size})"
-        Boolean => "BOOLEAN"
-        Date => "TEXT"
-        DateTime => "TEXT"
-        TimestampWithTimeZone => "TEXT"
-        Json => "TEXT"
+export function open_sqlite(path: string) -> i64 {
+    let handle = open(path);
+    execute(handle, "PRAGMA foreign_keys = ON");
+
+    # Reading and writing can go on at the same time.
+    if (path != ":memory:") execute(handle, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
+
+    return handle;
+}
+
+export function run_sqlite(handle: i64, sql: string, values: list<Value>) -> Answer {
+    let statement = prepare(handle, sql);
+    let mut answer = Answer {};
+    try {
+        for (i in range(0, len(values))) bind(statement, i + 1, values[i]);
+
+        let count = column_count(statement);
+        answer = count == 0 ? changed_by(handle, statement) : rows_from(statement, count);
+    } catch (error) {
+        finalize(statement);
+        panic(error.message);
+    }
+    finalize(statement);
+
+    return answer;
+}
+
+function rows_from(statement: i64, count: i32) -> Answer {
+    let places = range(0, count);
+    let mut rows: list<list<Option<string>>> = [];
+    while (step(statement)) rows = rows.append(places.map(fn(i: i32) -> Option<string> => cell(statement, i)));
+
+    return Answer {
+        columns: places.map(fn(i: i32) -> string => column_name(statement, i)),
+        rows: rows,
+        affected: i64(len(rows))
     };
 }
 
-function literal(value: Value) -> string {
+# `changes()` stays as it was for a statement that changes no rows, such as `CREATE TABLE`.
+function changed_by(handle: i64, statement: i64) -> Answer {
+    let before = number_from(handle, "SELECT total_changes()");
+    step(statement);
+    let is_same = number_from(handle, "SELECT total_changes()") == before;
+
+    return Answer { affected: is_same ? 0i64 : i64(number_from(handle, "SELECT changes()")) };
+}
+
+function number_from(handle: i64, sql: string) -> i64 {
+    let statement = prepare(handle, sql);
+    step(statement);
+    let text = column_string(statement, 0);
+    finalize(statement);
+
+    return deserialize(text);
+}
+
+function cell(statement: i64, place: i32) -> Option<string> {
+    if (column_is_null(statement, place)) return None;
+
+    return Some(column_string(statement, place));
+}
+
+function bind(statement: i64, place: i32, value: Value) -> null {
     return match value {
-        Nothing => "NULL"
-        Whole(number) => "{number}"
-        Real(number) => serialize(number)
-        Text(text) => "'" + replace(text, "'", "''") + "'"
+        Nothing => bind_null(statement, place)
+        Whole(number) => bind_i64(statement, place, number)
+        Real(number) => bind_float(statement, place, number)
+        Text(text) => bind_string(statement, place, text)
+        Exact(text) => bind_string(statement, place, checked(text))
+        Moment(text) => bind_string(statement, place, text)
+        Id(text) => bind_string(statement, place, text)
     };
 }
 
-function default_sql(otherwise: Default) -> string {
-    return match otherwise {
-        Nothing => ""
-        Constant(value) => " DEFAULT " + literal(value)
-        # As xorm writes dates itself, so that they can be compared.
-        Now => " DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z', 'now'))"
+# SQLite keeps a number with a fraction as a float, which is exact up to 15 digits.
+function checked(text: string) -> string {
+    let digits = replace(text, "-", "");
+    let number = replace(digits, ".", "");
+    let is_exact = match parse_i64(number) {
+        Some(value) => value < 1000000000000000i64
+        None => false
     };
-}
+    if (number != digits && !is_exact) panic("SQLite keeps 15 digits of a decimal, and {text} has more");
 
-function column_sql(column: ColumnDef) -> string {
-    let mut sql = "{quoted(column.name)} {type_sql(column.kind)}";
-    # A key can be null in SQLite if nobody says otherwise.
-    if (column.is_required || column.is_key) sql = sql + " NOT NULL";
-    sql = sql + default_sql(column.otherwise);
-    if (column.is_key) sql = sql + " PRIMARY KEY";
-    if (column.counts_up) sql = sql + " AUTOINCREMENT";
-    if (column.is_unique) sql = sql + " UNIQUE";
-
-    return sql;
-}
-
-function action_sql(when: string, action: Option<ForeignKeyAction>) -> string {
-    return match action {
-        Some(action) => " ON {when} " + action_name(action)
-        None => ""
-    };
-}
-
-function action_name(action: ForeignKeyAction) -> string {
-    return match action {
-        Restrict => "RESTRICT"
-        Cascade => "CASCADE"
-        SetNull => "SET NULL"
-        NoAction => "NO ACTION"
-        SetDefault => "SET DEFAULT"
-    };
-}
-
-function foreign_key_sql(table: string, key: ForeignKeyCreate) -> string {
-    if (key.from_column == "" || key.to_table == "") panic("a foreign key of `{table}` needs `from` and `to`");
-    if (key.from_table != table) panic("a foreign key of `{table}` comes from `{key.from_table}`");
-
-    let name = key.name == "" ? "" : "CONSTRAINT {quoted(key.name)} ";
-    let target = "{quoted(key.to_table)} ({quoted(key.to_column)})";
-    let actions = action_sql("DELETE", key.delete) + action_sql("UPDATE", key.update);
-
-    return "{name}FOREIGN KEY ({quoted(key.from_column)}) REFERENCES {target}{actions}";
-}
-
-function all_quoted(names: list<string>) -> string {
-    return join(names.map(quoted), ", ");
-}
-
-function check_name(name: string, what: string) -> null {
-    if (name == "") panic("{what} has no name: say it with `table(...)`");
-}
-
-export function create_table_sql(create: TableCreate) -> string {
-    check_name(create.name, "a new table");
-    if (len(create.columns) == 0) panic("the new table `{create.name}` has no columns");
-
-    let mut parts = create.columns.map(column_sql);
-    if (len(create.key) > 0) parts = parts.append("PRIMARY KEY ({all_quoted(create.key)})");
-    for (key in create.foreign_keys) parts = parts.append(foreign_key_sql(create.name, key));
-
-    let exists = create.can_exist ? "IF NOT EXISTS " : "";
-    let inside = join(parts, ", ");
-    return "CREATE TABLE {exists}{quoted(create.name)} ({inside})";
-}
-
-export function drop_table_sql(drop: TableDrop) -> string {
-    check_name(drop.name, "the table to drop");
-    let exists = drop.can_miss ? "IF EXISTS " : "";
-
-    return "DROP TABLE {exists}{quoted(drop.name)}";
-}
-
-# SQLite takes one change at a time.
-export function alter_table_sql(alter: TableAlter) -> list<string> {
-    check_name(alter.name, "the table to change");
-    if (len(alter.changes) == 0) panic("`{alter.name}` has nothing to change");
-
-    return alter.changes.map(fn(change: TableChange) -> string => "ALTER TABLE {quoted(alter.name)} {change_sql(change)}");
-}
-
-function change_sql(change: TableChange) -> string {
-    return match change {
-        Add(column) => "ADD COLUMN " + column_sql(column)
-        Drop(name) => "DROP COLUMN " + quoted(name)
-        Rename(names) => "RENAME COLUMN {quoted(names.before)} TO {quoted(names.after)}"
-    };
-}
-
-export function rename_table_sql(rename: TableRename) -> string {
-    check_name(rename.before, "the table to rename");
-
-    return "ALTER TABLE {quoted(rename.before)} RENAME TO {quoted(rename.after)}";
-}
-
-export function truncate_table_sql(truncate: TableTruncate) -> string {
-    check_name(truncate.name, "the table to empty");
-
-    return "DELETE FROM {quoted(truncate.name)}";
-}
-
-export function create_index_sql(index: IndexCreate) -> string {
-    check_name(index.table, "the table of an index");
-    if (index.name == "") panic("an index of `{index.table}` has no name: say it with `name(...)`");
-    if (len(index.columns) == 0) panic("the index `{index.name}` has no columns");
-
-    let unique = index.is_unique ? "UNIQUE " : "";
-    let exists = index.can_exist ? "IF NOT EXISTS " : "";
-    return "CREATE {unique}INDEX {exists}{quoted(index.name)} ON {quoted(index.table)} ({all_quoted(index.columns)})";
-}
-
-export function drop_index_sql(index: IndexDrop) -> string {
-    if (index.name == "") panic("the index to drop has no name: say it with `name(...)`");
-    let exists = index.can_miss ? "IF EXISTS " : "";
-
-    return "DROP INDEX {exists}{quoted(index.name)}";
+    return text;
 }
