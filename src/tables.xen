@@ -1,0 +1,320 @@
+grab { Database, fetch } from "database";
+grab { lower, replace, slice, split, starts_with } from "std::text";
+
+# What the tables of a database look like, as `ace generate entity` needs it.
+
+export struct ColumnInfo {
+    name: string,
+    # The type of its values in Xenith, or nothing if there is none for them.
+    kind: string,
+    # What the database calls it.
+    written: string,
+    # The texts that it can have, if the database has a list of them.
+    words: list<string> = [],
+    is_required: bool,
+    is_key: bool,
+    is_unique: bool = false,
+    # Whether the database picks the value.
+    is_picked: bool = false,
+    # Whether the database works it out from other columns.
+    is_worked_out: bool = false,
+    # The table that it belongs to, if it has the key of that one.
+    parent: string = ""
+}
+
+export struct TableInfo {
+    name: string,
+    columns: list<ColumnInfo>
+}
+
+struct Link {
+    table: string,
+    column: string,
+    parent: string,
+    # Nothing if it is the key of the other table.
+    parent_column: string
+}
+
+export async function tables_in(db: Database) -> list<TableInfo> {
+    let found = match db.get_database_backend() {
+        Sqlite => in_sqlite(db)
+        Postgres => in_postgres(db)
+        MySql => in_mysql(db)
+    };
+
+    return found.filter(fn(table: TableInfo) -> bool => table.name != "xorm_migrations");
+}
+
+# --- What all of them share ---
+
+function ask(db: Database, sql: string) -> list<list<string>> {
+    return fetch(db, sql, []).map(fn(row: list<Option<string>>) -> list<string> => row.map(text_or_nothing));
+}
+
+function text_or_nothing(value: Option<string>) -> string {
+    return match value {
+        Some(text) => text
+        None => ""
+    };
+}
+
+function together(table: string, column: string) -> string {
+    return serialize([table, column]);
+}
+
+# Rows with the name of a table, that of a column, and more.
+function by_table(rows: list<list<string>>, column_of: fn(list<string>) -> ColumnInfo) -> list<TableInfo> {
+    let mut found: list<TableInfo> = [];
+    for (row in rows) {
+        let last = len(found) - 1;
+        if (last >= 0 && found[last].name == row[0]) {
+            let mut table = found[last];
+            table.columns = table.columns.append(column_of(row));
+            found[last] = table;
+        } else {
+            found = found.append(TableInfo { name: row[0], columns: [column_of(row)] });
+        }
+    }
+
+    return found;
+}
+
+# Adds what was asked for on its own: the columns without two rows that are the same, and
+# those that belong to another table.
+function completed(tables: list<TableInfo>, unique: list<string>, links: list<Link>) -> list<TableInfo> {
+    return tables.map(fn(table: TableInfo) -> TableInfo {
+        let mut next = table;
+        next.columns = table.columns.map(fn(column: ColumnInfo) -> ColumnInfo {
+            let mut changed = column;
+            changed.is_unique = contains(unique, together(table.name, column.name));
+            changed.parent = parent_of(table, column, tables, links);
+
+            return changed;
+        });
+
+        return next;
+    });
+}
+
+# The table that has this column as its only key.
+function parent_of(table: TableInfo, column: ColumnInfo, tables: list<TableInfo>, links: list<Link>) -> string {
+    for (link in links) {
+        if (link.table != table.name || link.column != column.name) skip;
+
+        for (parent in tables) {
+            if (parent.name != link.parent) skip;
+
+            let keys = parent.columns.filter(fn(item: ColumnInfo) -> bool => item.is_key);
+            if (len(keys) != 1 || keys[0].kind != column.kind) skip;
+            if (link.parent_column == "" || link.parent_column == keys[0].name) return parent.name;
+        }
+    }
+
+    return "";
+}
+
+# --- SQLite ---
+
+function in_sqlite(db: Database) -> list<TableInfo> {
+    let mut tables: list<TableInfo> = [];
+    let mut unique: list<string> = [];
+    let mut links: list<Link> = [];
+    let names = ask(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY name").map(fn(row: list<string>) -> string => row[0]);
+    for (name in names) {
+        # `hidden` is 1 for a column that only virtual tables have.
+        let rows = ask(db, "SELECT '', name, type, \"notnull\", pk, hidden FROM pragma_table_xinfo({text_in_sql(name)}) WHERE hidden <> 1");
+        let keys = rows.filter(fn(row: list<string>) -> bool => row[4] != "0");
+        let columns = rows.map(fn(row: list<string>) -> ColumnInfo => ColumnInfo {
+            name: row[1],
+            kind: sqlite_kind(lower(row[2])),
+            written: row[2],
+            is_required: row[3] != "0" || row[4] != "0",
+            is_key: row[4] != "0",
+            is_picked: len(keys) == 1 && lower(row[2]) == "integer",
+            is_worked_out: row[5] != "0"
+        });
+        tables = tables.append(TableInfo { name: name, columns: columns });
+
+        for (index in ask(db, "SELECT name FROM pragma_index_list({text_in_sql(name)}) WHERE \"unique\" = 1 AND partial = 0 AND origin <> 'pk'")) {
+            let parts = ask(db, "SELECT name FROM pragma_index_info({text_in_sql(index[0])})");
+            if (len(parts) == 1) unique = unique.append(together(name, parts[0][0]));
+        }
+        links = links + sqlite_links(db, name, names);
+    }
+
+    return completed(tables, unique, links);
+}
+
+function sqlite_links(db: Database, name: string, names: list<string>) -> list<Link> {
+    let rows = ask(db, "SELECT MIN(\"from\"), MIN(\"table\"), MIN(\"to\") FROM pragma_foreign_key_list({text_in_sql(name)}) GROUP BY id HAVING COUNT(*) = 1");
+
+    return rows.map(fn(row: list<string>) -> Link => Link {
+        table: name,
+        column: row[0],
+        # SQLite finds `Users` when a key says `users`.
+        parent: same_name(row[1], names),
+        parent_column: row[2]
+    });
+}
+
+function same_name(name: string, names: list<string>) -> string {
+    for (other in names) if (lower(other) == lower(name)) return other;
+
+    return name;
+}
+
+function text_in_sql(text: string) -> string {
+    return "'" + replace(text, "'", "''") + "'";
+}
+
+# Any word can be a type in SQLite.
+function sqlite_kind(written: string) -> string {
+    if (written == "") return "string";
+    if (contains(written, "blob")) return "";
+    if (contains(written, "bool")) return "bool";
+    if (contains(written, "uuid")) return "Uuid";
+    if (contains(written, "datetime") || contains(written, "timestamp")) return "DateTime";
+    if (contains(written, "int")) return "i64";
+    if (contains(written, "decimal") || contains(written, "numeric")) return "Decimal";
+    if (contains(written, "real") || contains(written, "floa") || contains(written, "doub")) return "float";
+
+    return "string";
+}
+
+# --- Postgres ---
+
+const POSTGRES_COLUMNS: string = "SELECT c.table_name, c.column_name, c.data_type, c.udt_name, c.is_nullable, c.is_generated,
+        CASE WHEN c.is_identity = 'YES' OR c.column_default LIKE 'nextval(%' THEN 'yes' ELSE '' END,
+        CASE WHEN k.column_name IS NULL THEN '' ELSE 'yes' END
+    FROM information_schema.columns c
+    JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+    LEFT JOIN (
+        SELECT r.relname AS table_name, a.attname AS column_name FROM pg_index i
+        JOIN pg_class r ON r.oid = i.indrelid
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+        WHERE i.indisprimary AND r.relnamespace = current_schema()::regnamespace
+    ) k ON k.table_name = c.table_name AND k.column_name = c.column_name
+    WHERE c.table_schema = current_schema() AND t.table_type = 'BASE TABLE'
+    ORDER BY c.table_name, c.ordinal_position";
+
+const POSTGRES_UNIQUE: string = "SELECT r.relname, a.attname FROM pg_index i
+    JOIN pg_class r ON r.oid = i.indrelid
+    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+    WHERE i.indisunique AND NOT i.indisprimary AND i.indnkeyatts = 1 AND i.indpred IS NULL AND r.relnamespace = current_schema()::regnamespace";
+
+const POSTGRES_LINKS: string = "SELECT r.relname, a.attname, p.relname, b.attname FROM pg_constraint k
+    JOIN pg_class r ON r.oid = k.conrelid
+    JOIN pg_class p ON p.oid = k.confrelid
+    JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
+    JOIN pg_attribute b ON b.attrelid = k.confrelid AND b.attnum = k.confkey[1]
+    WHERE k.contype = 'f' AND cardinality(k.conkey) = 1 AND r.relnamespace = current_schema()::regnamespace AND p.relnamespace = r.relnamespace
+    ORDER BY k.conname";
+
+const POSTGRES_WORDS: string = "SELECT t.typname, e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid ORDER BY t.typname, e.enumsortorder";
+
+function in_postgres(db: Database) -> list<TableInfo> {
+    let mut words: map<string, list<string>> = {};
+    for (row in ask(db, POSTGRES_WORDS)) words[row[0]] = (contains(words, row[0]) ? words[row[0]] : []).append(row[1]);
+    let known = words;
+
+    let tables = by_table(ask(db, POSTGRES_COLUMNS), fn(row: list<string>) -> ColumnInfo {
+        let is_own = row[2] == "USER-DEFINED";
+
+        return ColumnInfo {
+            name: row[1],
+            kind: postgres_kind(row[2]),
+            written: is_own || row[2] == "ARRAY" ? row[3] : row[2],
+            words: is_own && contains(known, row[3]) ? known[row[3]] : [],
+            is_required: row[4] == "NO",
+            is_worked_out: row[5] == "ALWAYS",
+            is_picked: row[6] != "",
+            is_key: row[7] != ""
+        };
+    });
+
+    return completed(tables, pairs(ask(db, POSTGRES_UNIQUE)), links_in(ask(db, POSTGRES_LINKS)));
+}
+
+function pairs(rows: list<list<string>>) -> list<string> {
+    return rows.map(fn(row: list<string>) -> string => together(row[0], row[1]));
+}
+
+function links_in(rows: list<list<string>>) -> list<Link> {
+    return rows.map(fn(row: list<string>) -> Link => Link {
+        table: row[0],
+        column: row[1],
+        parent: row[2],
+        parent_column: row[3]
+    });
+}
+
+function postgres_kind(written: string) -> string {
+    if (contains(["smallint", "integer"], written)) return "i32";
+    if (written == "bigint") return "i64";
+    if (contains(["real", "double precision"], written)) return "float";
+    if (written == "numeric") return "Decimal";
+    if (written == "boolean") return "bool";
+    if (written == "uuid") return "Uuid";
+    if (starts_with(written, "timestamp")) return "DateTime";
+    if (written == "bytea") return "";
+
+    return "string";
+}
+
+# --- MySQL ---
+
+const MYSQL_COLUMNS: string = "SELECT c.table_name, c.column_name, c.data_type, c.column_type, c.is_nullable, c.extra, c.column_key
+    FROM information_schema.columns c
+    JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+    WHERE c.table_schema = DATABASE() AND t.table_type = 'BASE TABLE'
+    ORDER BY c.table_name, c.ordinal_position";
+
+const MYSQL_UNIQUE: string = "SELECT table_name, MIN(column_name) FROM information_schema.statistics
+    WHERE table_schema = DATABASE() AND non_unique = 0 AND index_name <> 'PRIMARY'
+    GROUP BY table_name, index_name HAVING COUNT(*) = 1 AND COUNT(sub_part) = 0 AND COUNT(column_name) = 1";
+
+const MYSQL_LINKS: string = "SELECT table_name, MIN(column_name), MIN(referenced_table_name), MIN(referenced_column_name) FROM information_schema.key_column_usage
+    WHERE table_schema = DATABASE() AND referenced_table_schema = DATABASE()
+    GROUP BY table_name, constraint_name HAVING COUNT(*) = 1 ORDER BY constraint_name";
+
+function in_mysql(db: Database) -> list<TableInfo> {
+    let tables = by_table(ask(db, MYSQL_COLUMNS), fn(row: list<string>) -> ColumnInfo {
+        let extra = lower(row[5]);
+
+        return ColumnInfo {
+            name: row[1],
+            kind: mysql_kind(lower(row[2]), lower(row[3])),
+            written: row[3],
+            words: lower(row[2]) == "enum" ? mysql_words(row[3]) : [],
+            is_required: row[4] == "NO",
+            # Not `DEFAULT_GENERATED`, which is a default that anybody can write over.
+            is_worked_out: contains(extra, "virtual generated") || contains(extra, "stored generated"),
+            is_picked: contains(extra, "auto_increment"),
+            is_key: row[6] == "PRI"
+        };
+    });
+
+    return completed(tables, pairs(ask(db, MYSQL_UNIQUE)), links_in(ask(db, MYSQL_LINKS)));
+}
+
+# The words in `enum('small','it''s')`.
+function mysql_words(written: string) -> list<string> {
+    let inside = slice(written, 6, len(written) - 2);
+
+    return split(inside, "','").map(fn(word: string) -> string => replace(word, "''", "'"));
+}
+
+function mysql_kind(kind: string, written: string) -> string {
+    if (starts_with(written, "tinyint(1)")) return "bool";
+    # An `int unsigned` goes up to 4294967295.
+    if (kind == "bigint" || (kind == "int" && contains(written, "unsigned"))) return "i64";
+    if (contains(["tinyint", "smallint", "mediumint", "int", "year"], kind)) return "i32";
+    if (kind == "float" || kind == "double") return "float";
+    if (kind == "decimal") return "Decimal";
+    if (kind == "datetime" || kind == "timestamp") return "DateTime";
+    if (written == "binary(16)" || kind == "uuid") return "Uuid";
+    if (contains(["char", "varchar", "tinytext", "text", "mediumtext", "longtext", "enum", "set", "json", "date", "time", "inet4", "inet6"], kind)) return "string";
+
+    # Bytes, bits and shapes.
+    return "";
+}
