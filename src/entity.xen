@@ -1,6 +1,6 @@
 grab { Condition, compared, matching, literally, of_key, is_key } from "condition";
 grab { UpdateOne, UpdateMany, DeleteMany } from "change";
-grab { place } from "table";
+grab { place, quoted, table_of } from "table";
 grab { related, related_through } from "relation";
 grab { Select } from "select";
 grab { insert_rows, upsert_rows } from "insert";
@@ -23,7 +23,7 @@ export type KeyOf<T> = T::PrimaryKey;
 # --- Finding ---
 
 export function find<T>() -> Select<T> {
-    return Select<T> { conditions: [] };
+    return Select<T> { table: quoted(table_of<T>()), conditions: [] };
 }
 
 export function find_by_id<T>(id: KeyOf<T>) -> Select<T> {

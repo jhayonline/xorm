@@ -64,9 +64,13 @@ export function place<T>(name: string) -> string {
 
 # All columns, in the order of the fields.
 export function places<T>() -> string {
-    let table = quoted(table_of<T>());
+    return places_in<T>(quoted(table_of<T>()));
+}
+
+# The same with the table at hand, in quotes.
+export function places_in<T>(table: string) -> string {
     let mut names: list<string> = [];
-    for (field in fields_of<T>()) if (!field.constant) names = names.append(table + "." + quoted(field.name));
+    for (field in fields_of<T>()) if (!field.constant) names = names.append("{table}.{quoted(field.name)}");
 
     return join(names, ", ");
 }

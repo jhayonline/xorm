@@ -1,5 +1,5 @@
 grab { Condition, joined, where_sql, values_in } from "condition";
-grab { columns_of, table_of, quoted, place, places } from "table";
+grab { columns_of, quoted, place, places_in } from "table";
 grab { Aggregate, Order } from "aggregate";
 grab { Value } from "value";
 grab { FieldInfo, name_of } from "std::types";
@@ -11,6 +11,8 @@ grab { join, parse_i64 } from "std::text";
 
 # A query for rows of `T`. Each step gives a new one, and `one`, `all` or `count` runs it.
 export struct Select<T> {
+    # In quotes, as SQL has it.
+    table: string,
     conditions: list<Condition<T>>,
     order: list<string> = [],
     most: Option<i64> = None,
@@ -26,14 +28,14 @@ export function Select::filter<T>(select: Select<T>, condition: Condition<T>) ->
 
 export function Select::order_by_asc<T, V>(select: Select<T>, field: Field<T, V>) -> Select<T> {
     let mut next = select;
-    next.order = select.order + ["{place<T>(field.name)} ASC"];
+    next.order = select.order + ["{select.table}.{quoted(field.name)} ASC"];
 
     return next;
 }
 
 export function Select::order_by_desc<T, V>(select: Select<T>, field: Field<T, V>) -> Select<T> {
     let mut next = select;
-    next.order = select.order + ["{place<T>(field.name)} DESC"];
+    next.order = select.order + ["{select.table}.{quoted(field.name)} DESC"];
 
     return next;
 }
@@ -75,11 +77,11 @@ function page_sql<T>(select: Select<T>, backend: DbBackend) -> string {
 }
 
 function sql_of<T>(select: Select<T>, what: string, backend: DbBackend) -> string {
-    return "SELECT {what} FROM {quoted(table_of<T>())}{where_sql(select.conditions)}{order_sql(select)}{page_sql(select, backend)}";
+    return "SELECT {what} FROM {select.table}{where_sql(select.conditions)}{order_sql(select)}{page_sql(select, backend)}";
 }
 
 export async function Select::all<T, C>(select: Select<T>, db: C) -> list<T> {
-    return rows_of<T>(fetch(db, sql_of(select, places<T>(), db.get_database_backend()), values_in(select.conditions)));
+    return rows_of<T>(fetch(db, sql_of(select, places_in<T>(select.table), db.get_database_backend()), values_in(select.conditions)));
 }
 
 export async function Select::one<T, C>(select: Select<T>, db: C) -> Option<T> {
@@ -214,7 +216,7 @@ function columns_sql<T>(only: SelectOnly<T>, backend: DbBackend) -> string {
     let listed = join(only.columns, ", ");
     let end = "{groups}{having}{order_sql(select)}{page_sql(select, backend)}";
 
-    return "SELECT {listed} FROM {quoted(table_of<T>())}{where_sql(select.conditions)}{end}";
+    return "SELECT {listed} FROM {select.table}{where_sql(select.conditions)}{end}";
 }
 
 # --- What the rows become ---
