@@ -1,0 +1,19 @@
+grab { ask } from "database";
+grab { rows_named } from "row";
+grab { Value } from "value";
+
+# A query in SQL of your own, whose columns have the names of the fields of `M`.
+export struct RawQuery<M> {
+    sql: string,
+    values: list<Value>
+}
+
+export async function RawQuery::all<M, C>(query: RawQuery<M>, db: C) -> list<M> {
+    return rows_named<M>(ask(db, query.sql, query.values));
+}
+
+export async function RawQuery::one<M, C>(query: RawQuery<M>, db: C) -> Option<M> {
+    let rows = await query.all(db);
+
+    return len(rows) == 0 ? None : Some(rows[0]);
+}

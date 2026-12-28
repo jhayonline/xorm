@@ -1,13 +1,15 @@
 grab { Condition, compared, matching, literally, of_key, is_key } from "condition";
 grab { UpdateOne, UpdateMany, DeleteMany } from "change";
-grab { columns_of, table_of, place, places, quoted } from "table";
+grab { place } from "table";
 grab { related, related_through } from "relation";
 grab { Select } from "select";
-grab { fetch } from "database";
-grab { Value, value_of } from "value";
-grab { rows_of, values_of } from "row";
-grab { join } from "std::text";
-grab { name_of, FieldInfo } from "std::types";
+grab { insert_rows, upsert_rows } from "insert";
+grab { OnConflict } from "conflict";
+grab { Aggregate } from "aggregate";
+grab { RawQuery } from "raw";
+grab { Value, value_of, is_nothing } from "value";
+grab { join, starts_with as text_starts_with } from "std::text";
+grab { name_of } from "std::types";
 
 # What a field is in the table. The value of each is an ordinary one: `user.id` is a number.
 export type Table = const string;
@@ -38,34 +40,40 @@ export function find_related_via<U, Link, T>(row: T) -> Select<U> {
     return find<U>().filter(related_through<U, Link, T>(row));
 }
 
+# Rows from SQL of your own, with a value for each `?`. Every field needs a column with its name.
+# `T` can be any struct: `find_by_sql<Total>("SELECT ...", [])`.
+export function find_by_sql<T>(sql: string, values: list<Value>) -> RawQuery<T> {
+    return RawQuery<T> { sql: sql, values: values };
+}
+
 # --- Saving ---
 
 # Gives the row as the database has it, with the primary key that it got.
 export async function insert<T, C>(row: T, db: C) -> T {
-    let rows = await insert_many<T, C>([row], db);
+    let rows = await insert_rows<T, C>([row], db);
 
     return rows[0];
 }
 
 # All rows are saved, or none.
 export async function insert_many<T, C>(rows: list<T>, db: C) -> list<T> {
-    if (len(rows) == 0) return [];
+    return await insert_rows<T, C>(rows, db);
+}
 
-    let columns = columns_of<T>();
-    let names = columns.map(fn(column: FieldInfo) -> string => quoted(column.name));
-    let marks = join(columns.map(fn(column: FieldInfo) -> string => "?"), ", ");
-    let groups = join(rows.map(fn(row: T) -> string => "({marks})"), ", ");
-    let values = rows.flat_map(fn(row: T) -> list<Value> => values_of(row));
+# Saves the row, or does what `conflict` says if there is one like it. Gives the row that is
+# in the database then.
+export async function upsert<T, C>(row: T, conflict: OnConflict<T>, db: C) -> T {
+    let rows = await upsert_rows<T, C>([row], conflict, db);
 
-    let table = quoted(table_of<T>());
-    let listed = join(names, ", ");
-    let sql = "INSERT INTO {table} ({listed}) VALUES {groups} RETURNING {places<T>()}";
+    return rows[0];
+}
 
-    return rows_of<T>(fetch(db, sql, values));
+export async function upsert_many<T, C>(rows: list<T>, conflict: OnConflict<T>, db: C) -> list<T> {
+    return await upsert_rows<T, C>(rows, conflict, db);
 }
 
 export function update<T>(row: T) -> UpdateOne<T> {
-    return UpdateOne<T> { condition: of_key(row), names: [], values: [] };
+    return UpdateOne<T> { row: row, names: [], values: [] };
 }
 
 export function update_many<T>() -> UpdateMany<T> {
@@ -87,11 +95,18 @@ export function delete_many<T>() -> DeleteMany<T> {
 # --- Conditions on a field: `User::age.gt(18)` ---
 
 export function eq<T, V>(field: Field<T, V>, value: V) -> Condition<T> {
-    return compared<T>(field.name, "IS", value_of(serialize(value), name_of<V>()));
+    let found = value_of(serialize(value), name_of<V>());
+
+    return is_nothing(found) ? is_null(field) : compared<T>(field.name, "=", found);
 }
 
 export function ne<T, V>(field: Field<T, V>, value: V) -> Condition<T> {
-    return compared<T>(field.name, "IS NOT", value_of(serialize(value), name_of<V>()));
+    let found = value_of(serialize(value), name_of<V>());
+    if (is_nothing(found)) return is_not_null(field);
+
+    # For a database, a null is neither the same as a value nor another one.
+    let other = compared<T>(field.name, "<>", found);
+    return text_starts_with(name_of<V>(), "Option<") ? other.or(is_null(field)) : other;
 }
 
 export function gt<T, V>(field: Field<T, V>, value: V) -> Condition<T> {
@@ -115,6 +130,9 @@ export function between<T, V>(field: Field<T, V>, least: V, most: V) -> Conditio
 }
 
 export function is_in<T, V>(field: Field<T, V>, values: list<V>) -> Condition<T> {
+    # Not every database takes an empty list.
+    if (len(values) == 0) return Condition<T> { sql: "1 = 0", values: [] };
+
     let marks = join(values.map(fn(value: V) -> string => "?"), ", ");
 
     return Condition<T> {
@@ -137,7 +155,8 @@ export function is_not_null<T, V>(field: Field<T, V>) -> Condition<T> {
     return Condition<T> { sql: "{place<T>(field.name)} IS NOT NULL", values: [] };
 }
 
-# `%` stands for any text and `_` for one character. Case doesn't matter for A to Z.
+# `%` stands for any text and `_` for one character. Whether case matters is up to the
+# database: it does in Postgres, and it doesn't in SQLite and MySQL.
 export function like<T, V>(field: Field<T, V>, pattern: string) -> Condition<T> {
     return compared<T>(field.name, "LIKE", Value::Text(pattern));
 }
@@ -152,4 +171,34 @@ export function starts_with<T, V>(field: Field<T, V>, text: string) -> Condition
 
 export function ends_with<T, V>(field: Field<T, V>, text: string) -> Condition<T> {
     return matching<T>(field.name, "%{literally(text)}");
+}
+
+# --- What the database works out from many rows ---
+
+function worked_out<T, V>(name: string, field: Field<T, V>) -> Aggregate<T> {
+    return Aggregate<T> { sql: "{name}({place<T>(field.name)})" };
+}
+
+export function count<T, V>(field: Field<T, V>) -> Aggregate<T> {
+    return worked_out("COUNT", field);
+}
+
+export function count_distinct<T, V>(field: Field<T, V>) -> Aggregate<T> {
+    return Aggregate<T> { sql: "COUNT(DISTINCT {place<T>(field.name)})" };
+}
+
+export function sum<T, V>(field: Field<T, V>) -> Aggregate<T> {
+    return worked_out("SUM", field);
+}
+
+export function avg<T, V>(field: Field<T, V>) -> Aggregate<T> {
+    return worked_out("AVG", field);
+}
+
+export function min<T, V>(field: Field<T, V>) -> Aggregate<T> {
+    return worked_out("MIN", field);
+}
+
+export function max<T, V>(field: Field<T, V>) -> Aggregate<T> {
+    return worked_out("MAX", field);
 }
