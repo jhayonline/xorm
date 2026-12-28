@@ -1,11 +1,12 @@
 grab { Migration, Migrator, drop_everything } from "migrator";
 grab { ConnectOptions, Database } from "database";
-grab { args, get } from "std::env";
+grab { database_url } from "settings";
+grab { args } from "std::env";
 grab { write_stderr } from "std::io";
 grab { read } from "std::fs";
 grab { sha256 } from "std::crypto";
 grab { to_base64 } from "std::bytes";
-grab { join, parse_i64, slice, split, starts_with, ends_with, trim } from "std::text";
+grab { join, parse_i64, split, starts_with, trim } from "std::text";
 
 # The program that `ace migrate` starts in the folder of the project:
 #
@@ -64,36 +65,6 @@ function steps_of(word: string) -> i32 {
     if (number < 1i64 || number > 1000000i64) panic("`{word}` isn't a number of migrations");
 
     return i32(number);
-}
-
-# --- The address of the database ---
-
-function database_url() -> string {
-    let found = get("DATABASE_URL");
-    if (found[1] && found[0] != "") return found[0];
-
-    let text = match read(".env") {
-        Pass(text) => text
-        Fail(error) => ""
-    };
-    for (line in split(text, "\n")) {
-        let url = setting_in(trim(line), "DATABASE_URL");
-        if (url != "") return url;
-    }
-
-    panic("which database? Set DATABASE_URL, here or in the file .env, as in DATABASE_URL=sqlite://shop.db");
-}
-
-# The value in a line such as `NAME="value"`.
-function setting_in(line: string, name: string) -> string {
-    let start = starts_with(line, "export ") ? 7 : 0;
-    let entry = trim(slice(line, start, len(line)));
-    if (!starts_with(entry, name + "=")) return "";
-
-    let value = trim(slice(entry, len(name) + 1, len(entry)));
-    let is_quoted = len(value) > 1 && (starts_with(value, "\"") && ends_with(value, "\"") || starts_with(value, "'") && ends_with(value, "'"));
-
-    return is_quoted ? slice(value, 1, len(value) - 1) : value;
 }
 
 # --- Files that change after they ran ---
