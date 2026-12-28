@@ -1,6 +1,6 @@
 grab { Database, ConnectOptions, Transaction, Condition, OnConflict, Order, Table, PrimaryKey, BelongsTo, Value, find_by_sql, not } from "xorm";
 grab { Address, Category, Message, Post, PostTag, Product, Seat, Status, Tag, User, by, empty, test_url, with_tables } from "entities";
-grab { Migration, MigrationStatus, Migrator, SchemaManager } from "xorm/migration";
+grab { ColumnDef, ForeignKey, Index, Migration, MigrationStatus, Migrator, SchemaManager, Table as NewTable } from "xorm/migration";
 grab { migrations, broken } from "migrations";
 grab { check, fails } from "checks";
 grab { on_a_server } from "servers";
@@ -520,6 +520,75 @@ async function migrating() -> null {
     check("fresh", "{await Migrator::fresh(db, all)} {await Shelf::find().count(db)}", "3 0");
 }
 
+enum Shops {
+    Table,
+    Id,
+    Name,
+    OwnerId
+}
+
+async function make_shops(m: SchemaManager) -> null {
+    let id = ColumnDef::new(Shops::Id).big_integer().auto_increment().primary_key();
+    await m.create_table(NewTable::create().table("owners").col(id));
+    await m.create_table(
+        NewTable::create()
+            .table(Shops::Table)
+            .col(id)
+            .col(ColumnDef::new(Shops::Name).string_len(10).default("it's \\ new"))
+            .col(ColumnDef::new(Shops::OwnerId).big_integer())
+    );
+    await m.create_table(NewTable::create().table(Shops::Table).if_not_exists().col(id));
+}
+
+async function change_shops(m: SchemaManager) -> null {
+    let index = Index::create().name("idx_shops_name").table(Shops::Table).col(Shops::Name).unique();
+    await m.create_index(index.if_not_exists());
+    await m.create_index(index.if_not_exists());
+    let is_there = await m.has_index(Shops::Table, "idx_shops_name");
+    let other = await m.has_index(Shops::Table, "other");
+    check("an index", "{is_there} {other}", "true false");
+    let gone = Index::drop().name("idx_shops_name").table(Shops::Table).if_exists();
+    await m.drop_index(gone);
+    await m.drop_index(gone);
+    let tables = [await m.has_table(Shops::Table), await m.has_table("none")];
+    let columns = [await m.has_column(Shops::Table, Shops::Name), await m.has_column(Shops::Table, "none")];
+    check("what there is", "{serialize(tables)} {serialize(columns)}", "[true,false] [true,false]");
+
+    let owner = ForeignKey::create().name("fk_shops_owner").from(Shops::Table, Shops::OwnerId).to("owners", "id");
+    let long = ColumnDef::new(Shops::Name).string_len(200).not_null().default("none");
+    if (by(true, false, false)) {
+        let hint = ": make a new table, copy the rows, and drop the old one";
+        await fails("a key later", async fn() -> null { await m.create_foreign_key(owner); }, "SQLite can't add a foreign key to a table that is there{hint}");
+        await fails("another type", async fn() -> null { await m.alter_table(NewTable::alter().table(Shops::Table).modify_column(long)); }, "SQLite can't change a column{hint}");
+    } else {
+        await m.create_foreign_key(owner);
+        await m.drop_foreign_key(ForeignKey::drop().name("fk_shops_owner").table(Shops::Table));
+        await m.alter_table(NewTable::alter().table(Shops::Table).modify_column(long));
+    }
+    await m.rename_table(NewTable::rename().table(Shops::Table, "stores"));
+    await m.get_connection().execute_unprepared("INSERT INTO stores (owner_id) VALUES (5)");
+    await m.truncate_table(NewTable::truncate().table("stores"));
+}
+
+struct Store {
+    table: Table = "shops",
+    id: PrimaryKey<i64> = 0,
+    name: Option<string>
+}
+
+async function altering() -> null {
+    let db = await Database::connect(test_url());
+    let first = Migration { name: "make", up: make_shops, down: change_shops };
+    let second = Migration { name: "change", up: change_shops, down: make_shops };
+    await Migrator::fresh(db, [first]);
+    await db.execute_unprepared("INSERT INTO shops (owner_id) VALUES (5)");
+    check("a default", match await Store::find().one(db) { Some(shop) => serialize(shop.name) None => "none" }, "\"it's \\\\ new\"");
+    await db.execute_unprepared("DELETE FROM shops");
+    check("changes", "{await Migrator::up(db, [first, second], None)}", "1");
+    await Migrator::fresh(db, []);
+    await db.close();
+}
+
 # Several servers that start at once.
 async function migrating_together() -> null {
     let path = "target/together.db";
@@ -539,6 +608,7 @@ async function migrating_together() -> null {
 
 async function main() -> i32 {
     await migrating();
+    await altering();
     await migrating_together();
     await saving();
     await finding();
