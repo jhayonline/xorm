@@ -1,0 +1,82 @@
+grab { keys_of, columns_of, quoted } from "table";
+grab { DbBackend } from "backend";
+grab { FieldInfo } from "std::types";
+grab { join } from "std::text";
+
+# What to do with a new row when there is one with the same values already:
+#
+#     OnConflict::column(User::email).update_column(User::age)
+export struct OnConflict<T> {
+    # The columns that can't be the same in two rows.
+    columns: list<string>,
+    updates: list<string> = [],
+    updates_all: bool = false,
+    does_nothing: bool = false
+}
+
+export function OnConflict::column<T, V>(field: Field<T, V>) -> OnConflict<T> {
+    return OnConflict<T> { columns: [field.name] };
+}
+
+# Another column, for rows that are the same if several of them are.
+export function OnConflict::and_column<T, V>(conflict: OnConflict<T>, field: Field<T, V>) -> OnConflict<T> {
+    let mut next = conflict;
+    next.columns = conflict.columns + [field.name];
+
+    return next;
+}
+
+# Takes this column from the new row.
+export function OnConflict::update_column<T, V>(conflict: OnConflict<T>, field: Field<T, V>) -> OnConflict<T> {
+    let mut next = conflict;
+    next.updates = conflict.updates + [field.name];
+
+    return next;
+}
+
+# Takes all columns from the new row, except the key.
+export function OnConflict::update_all<T>(conflict: OnConflict<T>) -> OnConflict<T> {
+    let mut next = conflict;
+    next.updates_all = true;
+
+    return next;
+}
+
+# Leaves the row that is there as it is.
+export function OnConflict::do_nothing<T>(conflict: OnConflict<T>) -> OnConflict<T> {
+    let mut next = conflict;
+    next.does_nothing = true;
+
+    return next;
+}
+
+function updated<T>(conflict: OnConflict<T>) -> list<string> {
+    if (!conflict.updates_all) return conflict.updates;
+
+    let keys = keys_of<T>().map(fn(key: FieldInfo) -> string => key.name);
+    let names = columns_of<T>().map(fn(column: FieldInfo) -> string => column.name);
+
+    return names.filter(fn(name: string) -> bool => !contains(keys, name) && !contains(conflict.columns, name));
+}
+
+# The end of an `INSERT`.
+export function conflict_sql<T>(conflict: OnConflict<T>, backend: DbBackend) -> string {
+    let names = updated(conflict);
+    if (len(names) == 0 && !conflict.does_nothing) panic("say what happens to the row that is there: `update_column`, `update_all` or `do_nothing`");
+
+    let columns = join(conflict.columns.map(quoted), ", ");
+    # MySQL has no way to do nothing, so a column gets the value that it has.
+    let same = quoted(conflict.columns[0]);
+    return match backend {
+        MySql => " ON DUPLICATE KEY UPDATE " + (conflict.does_nothing ? "{same} = {same}" : join(names.map(from_values), ", "))
+        _ => " ON CONFLICT ({columns}) DO " + (conflict.does_nothing ? "NOTHING" : "UPDATE SET " + join(names.map(from_excluded), ", "))
+    };
+}
+
+function from_values(name: string) -> string {
+    return "{quoted(name)} = VALUES({quoted(name)})";
+}
+
+function from_excluded(name: string) -> string {
+    return "{quoted(name)} = EXCLUDED.{quoted(name)}";
+}
