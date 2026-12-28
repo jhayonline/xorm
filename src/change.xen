@@ -1,0 +1,85 @@
+grab { Condition, where_sql, values_in } from "condition";
+grab { table_of, quoted, places } from "table";
+grab { fetch } from "database";
+grab { rows_of } from "row";
+grab { Value, value_of } from "value";
+grab { name_of } from "std::types";
+grab { join } from "std::text";
+
+# New values for one row: `user.update().set(User::age, 31).exec(db)`.
+export struct UpdateOne<T> {
+    condition: Condition<T>,
+    names: list<string>,
+    values: list<Value>
+}
+
+# New values for every row that fits the conditions.
+export struct UpdateMany<T> {
+    conditions: list<Condition<T>>,
+    names: list<string>,
+    values: list<Value>
+}
+
+export struct DeleteMany<T> {
+    conditions: list<Condition<T>>
+}
+
+export function UpdateOne::set<T, V>(change: UpdateOne<T>, field: Field<T, V>, value: V) -> UpdateOne<T> {
+    return UpdateOne<T> {
+        condition: change.condition,
+        names: change.names + [field.name],
+        values: change.values + [value_of(serialize(value), name_of<V>())]
+    };
+}
+
+export function UpdateMany::set<T, V>(change: UpdateMany<T>, field: Field<T, V>, value: V) -> UpdateMany<T> {
+    return UpdateMany<T> {
+        conditions: change.conditions,
+        names: change.names + [field.name],
+        values: change.values + [value_of(serialize(value), name_of<V>())]
+    };
+}
+
+export function UpdateMany::filter<T>(change: UpdateMany<T>, condition: Condition<T>) -> UpdateMany<T> {
+    return UpdateMany<T> {
+        conditions: change.conditions + [condition],
+        names: change.names,
+        values: change.values
+    };
+}
+
+export function DeleteMany::filter<T>(change: DeleteMany<T>, condition: Condition<T>) -> DeleteMany<T> {
+    return DeleteMany<T> { conditions: change.conditions + [condition] };
+}
+
+function update_sql<T>(names: list<string>, conditions: list<Condition<T>>) -> string {
+    if (len(names) == 0) panic("this update changes nothing: say what with `set`");
+
+    let changes = join(names.map(fn(name: string) -> string => "{quoted(name)} = ?"), ", ");
+
+    return "UPDATE {quoted(table_of<T>())} SET {changes}{where_sql(conditions)}";
+}
+
+# Gives the row as it is now.
+export async function UpdateOne::exec<T, C>(change: UpdateOne<T>, db: C) -> T {
+    let sql = "{update_sql(change.names, [change.condition])} RETURNING {places<T>()}";
+    let rows = rows_of<T>(fetch(db, sql, change.values + change.condition.values));
+
+    if (len(rows) == 0) panic("this `{name_of<T>()}` isn't in the database any more");
+
+    return rows[0];
+}
+
+# Gives how many rows there were.
+export async function UpdateMany::exec<T, C>(change: UpdateMany<T>, db: C) -> i64 {
+    let sql = "{update_sql(change.names, change.conditions)} RETURNING 1";
+
+    return i64(len(fetch(db, sql, change.values + values_in(change.conditions))));
+}
+
+# Gives how many rows there were.
+export async function DeleteMany::exec<T, C>(change: DeleteMany<T>, db: C) -> i64 {
+    let sql = "DELETE FROM {quoted(table_of<T>())}{where_sql(change.conditions)} RETURNING 1";
+
+    return i64(len(fetch(db, sql, values_in(change.conditions))));
+}
