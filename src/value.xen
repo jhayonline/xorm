@@ -1,4 +1,5 @@
 grab { Decimal } from "std::decimal";
+grab { name_of } from "std::types";
 grab { slice, split, starts_with, replace, parse_i64, parse_float } from "std::text";
 
 # A value on its way to the database.
@@ -6,7 +7,23 @@ export enum Value {
     Nothing,
     Whole(i64),
     Real(float),
-    Text(string)
+    Text(string),
+    # A `Decimal`, a `DateTime` and a `Uuid`, which each database writes in its own way.
+    Exact(string),
+    Moment(string),
+    Id(string)
+}
+
+# For your own SQL: `Value::of(18)`.
+export function Value::of<T>(value: T) -> Value {
+    return value_of(serialize(value), name_of<T>());
+}
+
+export function is_nothing(value: Value) -> bool {
+    return match value {
+        Nothing => true
+        _ => false
+    };
 }
 
 # The type without the `Option` around it.
@@ -22,18 +39,6 @@ function long_date(text: string) -> string {
     let digits = len(date) > 19 ? date : date + ".";
 
     return digits + slice("000000", 0, 26 - len(digits)) + "Z";
-}
-
-# SQLite keeps a number with a fraction as a float, which is exact up to 15 digits.
-function check_decimal(text: string) -> null {
-    let digits = replace(text, "-", "");
-    let number = replace(digits, ".", "");
-    let exact = match parse_i64(number) {
-        Some(value) => value < 1000000000000000i64
-        None => false
-    };
-
-    if (number != digits && !exact) panic("SQLite keeps 15 digits of a decimal, and {text} has more");
 }
 
 # What the database gets for a value that is written as JSON.
@@ -53,8 +58,9 @@ export function value_of(json: string, holds: string) -> Value {
 
     let text: string = deserialize(json);
 
-    if (kind == "DateTime") return Value::Text(long_date(text));
-    if (kind == "Decimal") check_decimal(text);
+    if (kind == "DateTime") return Value::Moment(long_date(text));
+    if (kind == "Decimal") return Value::Exact(text);
+    if (kind == "Uuid") return Value::Id(text);
 
     return Value::Text(text);
 }
@@ -77,6 +83,23 @@ function plain_decimal(text: string) -> string {
     return "{number}";
 }
 
+# A database writes `2026-01-15 09:30:00+00`, or leaves out the zone, which is UTC then.
+function plain_date(text: string) -> string {
+    if (len(text) == 10) return text + "T00:00:00Z";
+
+    let whole = replace(text, " ", "T");
+    let time = split(whole, "T");
+    if (len(time) != 2) return text;
+    if (contains(time[1], "Z")) return whole;
+
+    let has_zone = contains(time[1], "+") || contains(time[1], "-");
+    if (!has_zone) return whole + "Z";
+
+    # `+00` has no minutes.
+    let end = slice(whole, len(whole) - 3, len(whole) - 2);
+    return end == "+" || end == "-" ? whole + ":00" : whole;
+}
+
 # What the database gave, as the JSON of a field of this type. A value that doesn't fit is
 # written as a text, so that reading the row says which field it is.
 export function json_of(cell: Option<string>, holds: string) -> string {
@@ -87,9 +110,10 @@ export function json_of(cell: Option<string>, holds: string) -> string {
 }
 
 function json_of_text(text: string, kind: string) -> string {
-    if (kind == "bool" && text == "1") return "true";
-    if (kind == "bool" && text == "0") return "false";
+    if (kind == "bool" && (text == "1" || text == "t")) return "true";
+    if (kind == "bool" && (text == "0" || text == "f")) return "false";
     if (kind == "Decimal") return serialize(plain_decimal(text));
+    if (kind == "DateTime") return serialize(plain_date(text));
 
     let is_number = kind == "i32" || kind == "i64" || kind == "float";
     if (is_number && is_some(parse_float(text))) return text;
