@@ -1,0 +1,582 @@
+# The protocol of MySQL and MariaDB.
+# https://dev.mysql.com/doc/dev/mysql-server/latest/PAGE_PROTOCOL.html
+
+grab { Wire, text_of, end_of, wants_tls, needs_tls } from "wire";
+grab { Address } from "address";
+grab { Answer } from "backend";
+grab { Value, is_nothing } from "value";
+grab { float_from_le_bytes, float_to_le_bytes, from_be_bytes, from_le_bytes, from_list, join, slice, to_le_bytes, xor } from "std::bytes";
+grab { sha1, sha256 } from "std::crypto";
+grab { join as join_texts, replace, slice as part_of, split } from "std::text";
+
+struct Column {
+    name: string,
+    kind: i64,
+    has_no_sign: bool,
+    is_binary: bool,
+    size: i64
+}
+
+struct Prepared {
+    id: i64,
+    parameters: i64
+}
+
+export struct MySqlSession {
+    wire: Wire,
+    # The lists have one item each, so that all copies see what changes.
+    prepared: list<map<string, Prepared>>,
+    # The number of the next packet of this command.
+    sequence: list<i32>
+}
+
+# The answers of the server, by their first byte.
+const FINE: i32 = 0;
+const MORE: i32 = 1;
+const LOCAL_FILE: i32 = 251;
+const END: i32 = 254;
+const PROBLEM: i32 = 255;
+
+const MOST_PREPARED: i32 = 100;
+const MOST_IN_PACKET: i32 = 16777215;
+
+# --- Packets ---
+
+function send(session: MySqlSession, body: bytes) -> null {
+    let mut sequence = session.sequence;
+    let mut parts: list<bytes> = [];
+    let mut start = 0;
+    while (true) {
+        let left = len(body) - start;
+        let size = left < MOST_IN_PACKET ? left : MOST_IN_PACKET;
+        parts = parts + [to_le_bytes(i64(size), 3), from_list([sequence[0]]), slice(body, start, start + size)];
+        sequence[0] = sequence[0] == 255 ? 0 : sequence[0] + 1;
+        start += size;
+        # A full packet says that another one follows, even if that is empty.
+        if (size < MOST_IN_PACKET) stop;
+    }
+    session.wire.send(join(parts));
+}
+
+function command(session: MySqlSession, code: i32, body: bytes) -> null {
+    let mut sequence = session.sequence;
+    sequence[0] = 0;
+    session.wire.expect(true);
+    send(session, from_list([code]) + body);
+}
+
+function next(session: MySqlSession) -> bytes {
+    let mut sequence = session.sequence;
+    let mut parts: list<bytes> = [];
+    while (true) {
+        let head = session.wire.take(4);
+        let size = i32(from_le_bytes(head, 0, 3));
+        sequence[0] = head[3] == 255 ? 0 : head[3] + 1;
+        parts = parts.append(session.wire.take(size));
+        if (size < MOST_IN_PACKET) stop;
+    }
+
+    let body = len(parts) == 1 ? parts[0] : join(parts);
+    if (len(body) == 0) session.wire.lost("the server doesn't talk like MySQL");
+
+    return body;
+}
+
+# The next packet, unless it says that something went wrong.
+function next_fine(session: MySqlSession) -> bytes {
+    let body = next(session);
+    if (body[0] == PROBLEM) {
+        session.wire.expect(false);
+        panic(problem_in(body));
+    }
+
+    return body;
+}
+
+function problem_in(body: bytes) -> string {
+    # After the code there is a `#` with five letters, but not before the login.
+    let start = len(body) > 8 && body[3] == 35 ? 9 : 3;
+
+    return text_of(body, start, len(body));
+}
+
+# Reads the numbers and texts of a packet one after another.
+struct Reader {
+    body: bytes,
+    place: list<i32>
+}
+
+function reader(body: bytes, start: i32) -> Reader {
+    return Reader { body: body, place: [start] };
+}
+
+function Reader::skip_over(reader: Reader, count: i32) -> null {
+    let mut place = reader.place;
+    place[0] = place[0] + count;
+}
+
+function Reader::number(reader: Reader, size: i32) -> i64 {
+    let start = reader.place[0];
+    reader.skip_over(size);
+
+    return from_le_bytes(reader.body, start, size);
+}
+
+# A number that takes more bytes when it is larger.
+function Reader::length(reader: Reader) -> i64 {
+    let first = reader.number(1);
+    if (first < 251i64) return first;
+    if (first == 252i64) return reader.number(2);
+    if (first == 253i64) return reader.number(3);
+
+    return reader.number(8);
+}
+
+function Reader::part(reader: Reader) -> bytes {
+    let size = i32(reader.length());
+    let start = reader.place[0];
+    reader.skip_over(size);
+
+    return slice(reader.body, start, start + size);
+}
+
+function Reader::is_at_end(reader: Reader) -> bool {
+    return reader.place[0] >= len(reader.body);
+}
+
+function sized(data: bytes) -> list<bytes> {
+    let size = len(data);
+    if (size < 251) return [from_list([size]), data];
+    if (size < 65536) return [from_list([252]), to_le_bytes(i64(size), 2), data];
+    if (size < 16777216) return [from_list([253]), to_le_bytes(i64(size), 3), data];
+
+    return [from_list([254]), to_le_bytes(i64(size), 8), data];
+}
+
+# Whether a number has a bit, which is 1, 2, 4 and so on.
+function has(number: i64, bit: i64) -> bool {
+    let above = number / bit;
+
+    return above - above / 2i64 * 2i64 == 1i64;
+}
+
+# --- Connecting ---
+
+const TLS: i64 = 2048;
+
+# What xorm can do: rows that fit count as changed even if they stay the same, several
+# statements at once for SQL that runs as it is, and ways to log in with a name.
+const ABILITIES: i64 = 1024527;
+
+struct Greeting {
+    nonce: bytes,
+    way: string,
+    has_tls: bool
+}
+
+export function open_mysql(address: Address) -> MySqlSession {
+    let session = MySqlSession {
+        wire: Wire::open(address),
+        prepared: [{}],
+        sequence: [0]
+    };
+    try {
+        log_in(session, address);
+        # Quotes, dates and texts that are too long mean the same as in the other databases.
+        session.execute("SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES,PIPES_AS_CONCAT,STRICT_ALL_TABLES'), time_zone = '+00:00'");
+    } catch (error) {
+        session.wire.shut();
+        panic(error.message);
+    }
+
+    return session;
+}
+
+function greeting(session: MySqlSession) -> Greeting {
+    let body = next_fine(session);
+    if (body[0] != 10) panic("the server doesn't talk like MySQL");
+
+    # Its version, and the number of this connection.
+    let after_version = end_of(body, 1) + 1 + 4;
+    let abilities = from_le_bytes(body, after_version + 9, 2);
+    let more = after_version + 9 + 2 + 1 + 2;
+    let start = more + 2 + 1 + 10;
+    let nonce = slice(body, after_version, after_version + 8) + slice(body, start, start + 12);
+
+    return Greeting {
+        nonce: nonce,
+        way: text_of(body, start + 13, end_of(body, start + 13)),
+        has_tls: has(abilities, TLS)
+    };
+}
+
+function log_in(session: MySqlSession, address: Address) -> null {
+    let greeting = greeting(session);
+    let uses_tls = greeting.has_tls && wants_tls(address.protection);
+    if (!uses_tls && needs_tls(address.protection)) panic("the server has no TLS, and the address asks for it");
+
+    let abilities = uses_tls ? ABILITIES + TLS : ABILITIES;
+    # The largest packet, and utf8mb4.
+    let head = to_le_bytes(abilities, 4) + to_le_bytes(1073741824i64, 4) + from_list([45]) + from_list(range(0, 23).map(fn(i: i32) -> i32 => 0));
+    if (uses_tls) {
+        send(session, head);
+        session.wire.protect(address);
+    }
+
+    let end = from_list([0]);
+    let proof = proof_for(session, greeting.way, address.password, greeting.nonce);
+    let parts = [head, bytes(address.user), end, from_list([len(proof)]), proof, bytes(address.database), end, bytes(greeting.way), end];
+    send(session, join(parts));
+
+    let mut way = greeting.way;
+    while (true) {
+        let body = next_fine(session);
+        if (body[0] == FINE) return;
+        if (body[0] == END) {
+            # The server wants another way for this user.
+            let after = end_of(body, 1);
+            way = text_of(body, 1, after);
+            send(session, proof_for(session, way, address.password, slice(body, after + 1, after + 21)));
+        } else if (body[0] == MORE && len(body) > 1 && body[1] == 4) {
+            # The server doesn't remember the password, so it needs all of it.
+            send(session, plain(session, address.password));
+        } else if (body[0] != MORE || len(body) < 2 || body[1] != 3) {
+            panic("the server asks for a way to log in that xorm doesn't know");
+        }
+    }
+}
+
+function plain(session: MySqlSession, password: string) -> bytes {
+    if (!session.wire.is_secure[0]) panic("the server asks for the password itself, which is only safe with TLS: take `ssl-mode` out of the address");
+
+    return bytes(password) + from_list([0]);
+}
+
+# Shows that this side knows the password. Without one, there is nothing to show.
+function proof_for(session: MySqlSession, way: string, password: string, nonce: bytes) -> bytes {
+    if (way == "mysql_clear_password") return plain(session, password);
+    if (password == "") return bytes("");
+
+    let secret = bytes(password);
+    if (way == "mysql_native_password") return xor(sha1(secret), sha1(nonce + sha1(sha1(secret))));
+
+    # Another way may be meant for other users, and then the server says which one it wants.
+    return xor(sha256(secret), sha256(sha256(sha256(secret)) + nonce));
+}
+
+# --- Queries ---
+
+export function MySqlSession::is_broken(session: MySqlSession) -> bool {
+    return session.wire.is_lost();
+}
+
+export function MySqlSession::shut(session: MySqlSession) -> null {
+    if (!session.is_broken()) {
+        try {
+            command(session, 1, bytes(""));
+        } catch (error) {
+            # Then the server knows already.
+        }
+    }
+    session.wire.shut();
+}
+
+# One or several statements as they are, without values.
+export function MySqlSession::execute(session: MySqlSession, sql: string) -> null {
+    command(session, 3, bytes(sql));
+    while (true) {
+        let body = next_fine(session);
+        if (body[0] == LOCAL_FILE) {
+            # The server may not have files of this computer.
+            send(session, bytes(""));
+            next(session);
+            panic("xorm doesn't send files to the database");
+        }
+
+        let status = body[0] == FINE ? status_of(body) : pass_over(session, reader(body, 0).length());
+        if (!has(status, 8i64)) stop;
+    }
+    session.wire.expect(false);
+}
+
+function status_of(body: bytes) -> i64 {
+    let reader = reader(body, 1);
+    reader.length();
+    reader.length();
+
+    return reader.number(2);
+}
+
+# Reads rows that nobody asked for, and gives the status after them.
+function pass_over(session: MySqlSession, columns: i64) -> i64 {
+    for (i in range(0i64, columns + 1i64)) next_fine(session);
+    while (true) {
+        let body = next_fine(session);
+        if (is_end(body)) return from_le_bytes(body, 3, 2);
+    }
+
+    return 0i64;
+}
+
+function is_end(body: bytes) -> bool {
+    return body[0] == END && len(body) < 9;
+}
+
+export function MySqlSession::run(session: MySqlSession, sql: string, values: list<Value>) -> Answer {
+    let known = prepare(session, sql);
+    if (i64(len(values)) != known.parameters) panic("the query has {known.parameters} `?`, and there are {len(values)} values for them");
+
+    command(session, 23, to_le_bytes(known.id, 4) + from_list([0, 1, 0, 0, 0]) + bound(values));
+    let first = next_fine(session);
+    if (first[0] == FINE) {
+        let reader = reader(first, 1);
+        let affected = reader.length();
+        session.wire.expect(false);
+
+        return Answer { affected: affected, last_id: reader.length() };
+    }
+
+    let columns = read_columns(session, reader(first, 0).length());
+    let mut rows: list<list<Option<string>>> = [];
+    while (true) {
+        let body = next_fine(session);
+        if (is_end(body)) stop;
+
+        rows = rows.append(cells(body, columns));
+    }
+    session.wire.expect(false);
+
+    return Answer { columns: columns.map(fn(column: Column) -> string => column.name), rows: rows };
+}
+
+function prepare(session: MySqlSession, sql: string) -> Prepared {
+    let mut all = session.prepared;
+    if (contains(all[0], sql)) return all[0][sql];
+
+    if (len(all[0]) >= MOST_PREPARED) {
+        for (old, known in all[0]) command(session, 25, to_le_bytes(known.id, 4));
+        # There is no answer to these.
+        all[0] = {};
+    }
+
+    command(session, 22, bytes(sql));
+    let reader = reader(next_fine(session), 1);
+    let id = reader.number(4);
+    let columns = reader.number(2);
+    let parameters = reader.number(2);
+    if (parameters > 0i64) read_columns(session, parameters);
+    if (columns > 0i64) read_columns(session, columns);
+    session.wire.expect(false);
+
+    let known = Prepared { id: id, parameters: parameters };
+    let mut statements = all[0];
+    statements[sql] = known;
+
+    return known;
+}
+
+function read_columns(session: MySqlSession, count: i64) -> list<Column> {
+    let columns = range(0i64, count).map(fn(i: i64) -> Column {
+        let reader = reader(next_fine(session), 0);
+        # Where it is from: the catalog, the database and two names of the table.
+        for (i in range(0, 4)) reader.part();
+        let name = reader.part();
+        reader.part();
+        reader.skip_over(1);
+        let letters = reader.number(2);
+        let size = reader.number(4);
+        let kind = reader.number(1);
+
+        return Column {
+            name: text_of(name, 0, len(name)),
+            kind: kind,
+            has_no_sign: has(reader.number(2), 32i64),
+            is_binary: letters == 63i64,
+            size: size
+        };
+    });
+    next_fine(session);
+
+    return columns;
+}
+
+# --- Values ---
+
+# The types that values and columns have.
+const DOUBLE: i32 = 5;
+const NULL: i32 = 6;
+const WHOLE: i32 = 8;
+const DATE_AND_TIME: i32 = 12;
+const EXACT: i32 = 246;
+const DATA: i32 = 252;
+const LETTERS: i32 = 253;
+
+function bound(values: list<Value>) -> bytes {
+    if (len(values) == 0) return bytes("");
+
+    # A bit for each value that is null.
+    let mut nulls = range(0, (len(values) + 7) / 8).map(fn(i: i32) -> i32 => 0);
+    let mut bit = 1;
+    for (i in range(0, len(values))) {
+        if (is_nothing(values[i])) nulls[i / 8] = nulls[i / 8] + bit;
+        bit = bit == 128 ? 1 : bit * 2;
+    }
+
+    let kinds = values.flat_map(fn(value: Value) -> list<i32> => [kind_of(value), 0]);
+    let parts = values.flat_map(data_of);
+
+    return join([from_list(nulls), from_list([1]), from_list(kinds)] + parts);
+}
+
+function kind_of(value: Value) -> i32 {
+    return match value {
+        Nothing => NULL
+        Whole(number) => WHOLE
+        Real(number) => DOUBLE
+        Text(text) => LETTERS
+        Exact(text) => EXACT
+        Moment(text) => DATE_AND_TIME
+        Id(text) => DATA
+    };
+}
+
+function data_of(value: Value) -> list<bytes> {
+    return match value {
+        Nothing => []
+        Whole(number) => [to_le_bytes(number, 8)]
+        Real(number) => [float_to_le_bytes(number)]
+        Text(text) => sized(bytes(text))
+        Exact(text) => sized(bytes(text))
+        Moment(text) => [moment_of(text)]
+        Id(text) => sized(id_of(text))
+    };
+}
+
+# From `2026-01-15T09:30:00.000000Z`.
+function moment_of(text: string) -> bytes {
+    let year = to_le_bytes(i64(digits(text, 0, 4)), 2);
+    let rest = [digits(text, 5, 7), digits(text, 8, 10), digits(text, 11, 13), digits(text, 14, 16), digits(text, 17, 19)];
+
+    # The first byte says how many there are.
+    return join([from_list([11]), year, from_list(rest), to_le_bytes(i64(digits(text, 20, 26)), 4)]);
+}
+
+function digits(text: string, start: i32, end: i32) -> i32 {
+    let data = bytes(part_of(text, start, end));
+    let mut number = 0;
+    for (i in range(0, len(data))) number = number * 10 + data[i] - 48;
+
+    return number;
+}
+
+# The 16 bytes of `936da01f-9abd-4d9d-80c7-02af85c822a8`.
+function id_of(text: string) -> bytes {
+    let letters = bytes(replace(text, "-", ""));
+
+    return from_list(range(0, 16).map(fn(i: i32) -> i32 => half(letters[i * 2]) * 16 + half(letters[i * 2 + 1])));
+}
+
+function half(letter: i32) -> i32 {
+    return letter < 58 ? letter - 48 : letter < 91 ? letter - 55 : letter - 87;
+}
+
+function cells(body: bytes, columns: list<Column>) -> list<Option<string>> {
+    # The bits that say which are null start at the third.
+    let reader = reader(body, 1 + (len(columns) + 9) / 8);
+    let mut found: list<Option<string>> = [];
+    let mut byte = 1;
+    let mut bit = 4;
+    for (column in columns) {
+        found = found.append(has(i64(body[byte]), i64(bit)) ? None : Some(cell(reader, column)));
+        bit = bit == 128 ? 1 : bit * 2;
+        if (bit == 1) byte += 1;
+    }
+
+    return found;
+}
+
+function cell(reader: Reader, column: Column) -> string {
+    let kind = column.kind;
+    if (kind == 1i64) return whole(reader.number(1), 256i64, column);
+    if (kind == 2i64 || kind == 13i64) return whole(reader.number(2), 65536i64, column);
+    if (kind == 3i64 || kind == 9i64) return whole(reader.number(4), 4294967296i64, column);
+    if (kind == 8i64) return column.has_no_sign ? large(reader.number(4), reader.number(4)) : "{reader.number(8)}";
+    if (kind == 4i64 || kind == 5i64) {
+        let size = kind == 4i64 ? 4 : 8;
+        reader.skip_over(size);
+
+        return serialize(float_from_le_bytes(reader.body, reader.place[0] - size, size));
+    }
+    if (kind == 7i64 || kind == 10i64 || kind == 12i64) return moment(reader, kind == 10i64);
+    if (kind == 11i64) return time(reader);
+
+    let data = reader.part();
+    # A `BIT` is a number, and 16 bytes are a `Uuid`.
+    if (kind == 16i64) return "{from_be_bytes(data, 0, len(data))}";
+    if (kind >= 253i64 && kind <= 254i64 && column.is_binary && column.size == 16i64 && len(data) == 16) return written_id(data);
+
+    return text_of(data, 0, len(data));
+}
+
+function whole(number: i64, limit: i64, column: Column) -> string {
+    return "{!column.has_no_sign && number >= limit / 2i64 ? number - limit : number}";
+}
+
+# A number without a sign can be larger than an `i64`, but its half can't.
+function large(low: i64, high: i64) -> string {
+    let half = high * 2147483648i64 + low / 2i64;
+    if (half < 4611686018427387904i64) return "{half * 2i64 + low - low / 2i64 * 2i64}";
+
+    let tens = half / 5i64;
+    return "{tens}{(half - tens * 5i64) * 2i64 + low - low / 2i64 * 2i64}";
+}
+
+function padded(number: i64, size: i32) -> string {
+    let text = "{number}";
+
+    return part_of("000000", 0, size - len(text)) + text;
+}
+
+# As xorm writes it itself: `2026-01-15T09:30:00.000000Z`.
+function moment(reader: Reader, is_date: bool) -> string {
+    let size = reader.number(1);
+    let year = size > 0i64 ? reader.number(2) : 0i64;
+    let month = size > 0i64 ? reader.number(1) : 0i64;
+    let day = size > 0i64 ? reader.number(1) : 0i64;
+    let hour = size > 4i64 ? reader.number(1) : 0i64;
+    let minute = size > 4i64 ? reader.number(1) : 0i64;
+    let second = size > 4i64 ? reader.number(1) : 0i64;
+    let part = size > 7i64 ? reader.number(4) : 0i64;
+
+    let date = "{padded(year, 4)}-{padded(month, 2)}-{padded(day, 2)}";
+    if (is_date) return date;
+
+    return "{date}T{padded(hour, 2)}:{padded(minute, 2)}:{padded(second, 2)}.{padded(part, 6)}Z";
+}
+
+function time(reader: Reader) -> string {
+    let size = reader.number(1);
+    if (size == 0i64) return "00:00:00";
+
+    let sign = reader.number(1) == 1i64 ? "-" : "";
+    let days = reader.number(4);
+    let hours = reader.number(1) + days * 24i64;
+    let minutes = reader.number(1);
+    let seconds = reader.number(1);
+    let part = size > 8i64 ? "." + padded(reader.number(4), 6) : "";
+    let hour = hours < 100i64 ? padded(hours, 2) : "{hours}";
+
+    return "{sign}{hour}:{padded(minutes, 2)}:{padded(seconds, 2)}{part}";
+}
+
+function written_id(data: bytes) -> string {
+    let digits = split("0 1 2 3 4 5 6 7 8 9 a b c d e f", " ");
+    let text = join_texts(range(0, 16).map(fn(i: i32) -> string {
+        let high = data[i] / 16;
+        let dash = i == 4 || i == 6 || i == 8 || i == 10 ? "-" : "";
+
+        return dash + digits[high] + digits[data[i] - high * 16];
+    }), "");
+
+    return text;
+}
