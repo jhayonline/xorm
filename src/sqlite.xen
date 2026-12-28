@@ -2,15 +2,32 @@ grab { Answer } from "backend";
 grab { Value } from "value";
 grab { open, execute, prepare, bind_i64, bind_float, bind_string, bind_null, step, column_count, column_name, column_is_null, column_string, finalize } from "std::db";
 grab { parse_i64, replace } from "std::text";
+grab { monotonic_millis, sleep_millis } from "std::time";
 
 export function open_sqlite(path: string) -> i64 {
     let handle = open(path);
     execute(handle, "PRAGMA foreign_keys = ON");
 
-    # Reading and writing can go on at the same time.
-    if (path != ":memory:") execute(handle, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
+    if (path != ":memory:") share_file(handle);
 
     return handle;
+}
+
+const PATIENCE: i64 = 5000;
+
+# Lets reading and writing go on at the same time. SQLite waits when a file is busy, but not
+# for this, as when several programs open a new file at once.
+function share_file(handle: i64) -> null {
+    let start = monotonic_millis();
+    while (true) {
+        try {
+            execute(handle, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
+            return;
+        } catch (error) {
+            if (!contains(error.message, "locked") || monotonic_millis() - start > PATIENCE) panic(error.message);
+        }
+        sleep_millis(5i64);
+    }
 }
 
 export function run_sqlite(handle: i64, sql: string, values: list<Value>) -> Answer {
