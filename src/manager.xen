@@ -1,0 +1,55 @@
+grab { IndexCreate, IndexDrop, TableAlter, TableCreate, TableDrop, TableRename, TableTruncate } from "schema";
+grab { create_index_sql, create_table_sql, drop_index_sql, drop_table_sql, alter_table_sql, rename_table_sql, truncate_table_sql } from "sqlite";
+grab { Transaction, fetch } from "database";
+grab { Value } from "value";
+grab { identifier } from "identifier";
+
+# What a migration changes the tables with. All of it is in one transaction.
+export struct SchemaManager {
+    tx: Transaction
+}
+
+export async function SchemaManager::create_table(m: SchemaManager, table: TableCreate) -> null {
+    await m.tx.execute_unprepared(create_table_sql(table));
+}
+
+export async function SchemaManager::drop_table(m: SchemaManager, table: TableDrop) -> null {
+    await m.tx.execute_unprepared(drop_table_sql(table));
+}
+
+export async function SchemaManager::alter_table(m: SchemaManager, table: TableAlter) -> null {
+    for (sql in alter_table_sql(table)) await m.tx.execute_unprepared(sql);
+}
+
+export async function SchemaManager::rename_table(m: SchemaManager, table: TableRename) -> null {
+    await m.tx.execute_unprepared(rename_table_sql(table));
+}
+
+export async function SchemaManager::truncate_table(m: SchemaManager, table: TableTruncate) -> null {
+    await m.tx.execute_unprepared(truncate_table_sql(table));
+}
+
+export async function SchemaManager::create_index(m: SchemaManager, index: IndexCreate) -> null {
+    await m.tx.execute_unprepared(create_index_sql(index));
+}
+
+export async function SchemaManager::drop_index(m: SchemaManager, index: IndexDrop) -> null {
+    await m.tx.execute_unprepared(drop_index_sql(index));
+}
+
+export async function SchemaManager::has_table<T>(m: SchemaManager, table: T) -> bool {
+    let sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE";
+
+    return len(fetch(m.tx, sql, [Value::Text(identifier(table))])) > 0;
+}
+
+export async function SchemaManager::has_column<T, C>(m: SchemaManager, table: T, column: C) -> bool {
+    let sql = "SELECT 1 FROM pragma_table_info(?) WHERE name = ? COLLATE NOCASE";
+
+    return len(fetch(m.tx, sql, [Value::Text(identifier(table)), Value::Text(identifier(column))])) > 0;
+}
+
+# For queries with entities, or for SQL of your own.
+export function SchemaManager::get_connection(m: SchemaManager) -> Transaction {
+    return m.tx;
+}
