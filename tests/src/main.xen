@@ -109,6 +109,11 @@ async function finding() -> null {
     let pages = User::find().order_by_asc(User::id).paginate(db, 2);
     let last = await pages.fetch_page(1);
     check("pages", "{await pages.num_items()} {await pages.num_pages()} {emails(last)}", "3 2 esi@home.com");
+
+    let ordered = User::find().order_by_desc(User::age);
+    let shop = ordered.filter(User::email.contains("shop"));
+    check("counts", "{await ordered.count(db)} {await shop.count(db)}", "3 2");
+    check("counts of a part", "{await ordered.limit(2).count(db)} {await ordered.offset(2).count(db)} {await shop.limit(5).offset(1).count(db)}", "2 1 1");
 }
 
 async function changing_many() -> null {
