@@ -67,6 +67,8 @@ export function value_of(json: string, holds: string) -> Value {
 
 # SQLite writes very small and very large numbers as `1.5e-07`, which isn't a decimal.
 function plain_decimal(text: string) -> string {
+    if (!contains(text, "e")) return text;
+
     let parts = split(text, "e");
 
     if (len(parts) != 2) return text;
@@ -87,6 +89,9 @@ function plain_decimal(text: string) -> string {
 function plain_date(text: string) -> string {
     if (len(text) == 10) return text + "T00:00:00Z";
 
+    # As `long_date` writes it.
+    if (len(text) == 27 && slice(text, 10, 11) == "T" && slice(text, 26, 27) == "Z") return text;
+
     let whole = replace(text, " ", "T");
     let time = split(whole, "T");
     if (len(time) != 2) return text;
@@ -100,30 +105,61 @@ function plain_date(text: string) -> string {
     return end == "+" || end == "-" ? whole + ":00" : whole;
 }
 
-# What the database gave, as the JSON of a field of this type. A value that doesn't fit is
+# What a field holds, as far as reading it goes.
+export enum Kind {
+    Words,
+    Number,
+    Flag,
+    Exact,
+    Moment,
+    Collection,
+    Other
+}
+
+# From the type of a field, which `Option` changes nothing about.
+export function kind_of(holds: string) -> Kind {
+    let kind = inside(holds);
+    if (kind == "string") return Kind::Words;
+    if (kind == "i32" || kind == "i64" || kind == "float") return Kind::Number;
+    if (kind == "bool") return Kind::Flag;
+    if (kind == "Decimal") return Kind::Exact;
+    if (kind == "DateTime") return Kind::Moment;
+
+    let is_collection = starts_with(kind, "list<") || starts_with(kind, "map<") || starts_with(kind, "tuple<");
+
+    return is_collection ? Kind::Collection : Kind::Other;
+}
+
+# What the database gave, as the JSON of a field of this kind. A value that doesn't fit is
 # written as a text, so that reading the row says which field it is.
-export function json_of(cell: Option<string>, holds: string) -> string {
+export function json_of(cell: Option<string>, kind: Kind) -> string {
     return match cell {
-        Some(text) => json_of_text(text, inside(holds))
+        Some(text) => json_of_text(text, kind)
         None => "null"
     };
 }
 
-function json_of_text(text: string, kind: string) -> string {
-    if (kind == "bool" && (text == "1" || text == "t")) return "true";
-    if (kind == "bool" && (text == "0" || text == "f")) return "false";
-    if (kind == "Decimal") return serialize(plain_decimal(text));
-    if (kind == "DateTime") return serialize(plain_date(text));
+function json_of_text(text: string, kind: Kind) -> string {
+    return match kind {
+        Words => serialize(text)
+        Number => is_some(parse_float(text)) ? text : json_of_other(text)
+        Flag => json_of_flag(text)
+        Exact => serialize(plain_decimal(text))
+        Moment => serialize(plain_date(text))
+        Collection => text
+        Other => json_of_other(text)
+    };
+}
 
-    let is_number = kind == "i32" || kind == "i64" || kind == "float";
-    if (is_number && is_some(parse_float(text))) return text;
+function json_of_flag(text: string) -> string {
+    if (text == "1" || text == "t") return "true";
+    if (text == "0" || text == "f") return "false";
 
-    let is_list = starts_with(kind, "list<") || starts_with(kind, "map<") || starts_with(kind, "tuple<");
-    if (is_list) return text;
+    return json_of_other(text);
+}
 
-    let is_object = kind != "string" && (starts_with(text, "{{") || starts_with(text, "["));
-
-    return is_object ? text : serialize(text);
+function json_of_other(text: string) -> string {
+    return starts_with(text, "{{") || starts_with(text, "[") ? text : serialize(text);
 }
 
 function is_some(number: Option<float>) -> bool {

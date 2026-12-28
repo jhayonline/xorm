@@ -1,5 +1,5 @@
 grab { columns_of, is_a, keys_of } from "table";
-grab { Value, value_of, json_of } from "value";
+grab { Value, Kind, kind_of, value_of, json_of } from "value";
 grab { Answer } from "backend";
 grab { FieldInfo, name_of } from "std::types";
 grab { parse_or_panic, get } from "std::json";
@@ -53,22 +53,24 @@ function rows_at<T>(rows: list<list<Option<string>>>, found: list<i32>) -> list<
     if (len(rows) == 0) return [];
 
     let columns = columns_of<T>();
-    let names = columns.map(fn(column: FieldInfo) -> string => serialize(column.name));
-    let objects = rows.map(fn(row: list<Option<string>>) -> string {
-        let mut fields: list<string> = [];
-        for (i in range(0, len(columns))) fields = fields.append("{names[i]}:{json_of(row[found[i]], columns[i].holds)}");
+    let starts = columns.map(fn(column: FieldInfo) -> string => serialize(column.name) + ":");
+    let kinds = columns.map(fn(column: FieldInfo) -> Kind => kind_of(column.holds));
+    let mut text = "[";
+    for (row in rows) {
+        text = text + (len(text) == 1 ? "{{" : ",{{");
+        for (i in range(0, len(kinds))) text = text + (i == 0 ? "" : ",") + starts[i] + json_of(row[found[i]], kinds[i]);
+        text = text + "}}";
+    }
 
-        return "{{" + join(fields, ",") + "}}";
-    });
-
-    return deserialize("[" + join(objects, ",") + "]");
+    return deserialize(text + "]");
 }
 
 # Rows as tuples, or as single values if there is one column.
 export function tuples_of<T>(answer: Answer) -> list<T> {
     let whole = name_of<T>();
     let is_tuple = starts_with(whole, "(");
-    let kinds = is_tuple ? types_in(slice(whole, 1, len(whole) - 1)) : [whole];
+    let types = is_tuple ? types_in(slice(whole, 1, len(whole) - 1)) : [whole];
+    let kinds = types.map(kind_of);
     if (len(kinds) != len(answer.columns)) panic("the query gives {len(answer.columns)} columns, and `{whole}` has {len(kinds)}");
 
     let rows = answer.rows.map(fn(row: list<Option<string>>) -> string {
