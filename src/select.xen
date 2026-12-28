@@ -1,0 +1,143 @@
+grab { Condition, where_sql, values_in } from "condition";
+grab { table_of, quoted, place, places } from "table";
+grab { with_related } from "relation";
+grab { fetch } from "database";
+grab { rows_of } from "row";
+grab { join, parse_i64 } from "std::text";
+
+# A query for rows of `T`. Each step gives a new one, and `one`, `all` or `count` runs it.
+export struct Select<T> {
+    conditions: list<Condition<T>>,
+    order: list<string> = [],
+    most: Option<i64> = None,
+    skip: i64 = 0
+}
+
+export function Select::filter<T>(select: Select<T>, condition: Condition<T>) -> Select<T> {
+    let mut next = select;
+    next.conditions = select.conditions + [condition];
+
+    return next;
+}
+
+export function Select::order_by_asc<T, V>(select: Select<T>, field: Field<T, V>) -> Select<T> {
+    let mut next = select;
+    next.order = select.order + ["{place<T>(field.name)} ASC"];
+
+    return next;
+}
+
+export function Select::order_by_desc<T, V>(select: Select<T>, field: Field<T, V>) -> Select<T> {
+    let mut next = select;
+    next.order = select.order + ["{place<T>(field.name)} DESC"];
+
+    return next;
+}
+
+export function Select::limit<T>(select: Select<T>, most: i64) -> Select<T> {
+    let mut next = select;
+    next.most = Some(most);
+
+    return next;
+}
+
+export function Select::offset<T>(select: Select<T>, skip: i64) -> Select<T> {
+    let mut next = select;
+    next.skip = skip;
+
+    return next;
+}
+
+function sql_of<T>(select: Select<T>, what: string) -> string {
+    let order = len(select.order) == 0 ? "" : " ORDER BY " + join(select.order, ", ");
+    # In SQLite, -1 is no limit.
+    let most = match select.most {
+        Some(most) => most
+        None => -1i64
+    };
+    let part = most < 0i64 && select.skip == 0i64 ? "" : " LIMIT {most} OFFSET {select.skip}";
+
+    return "SELECT {what} FROM {quoted(table_of<T>())}{where_sql(select.conditions)}{order}{part}";
+}
+
+export async function Select::all<T, C>(select: Select<T>, db: C) -> list<T> {
+    return rows_of<T>(fetch(db, sql_of(select, places<T>()), values_in(select.conditions)));
+}
+
+export async function Select::one<T, C>(select: Select<T>, db: C) -> Option<T> {
+    let rows = await select.limit(1i64).all(db);
+
+    return len(rows) == 0 ? None : Some(rows[0]);
+}
+
+export async function Select::count<T, C>(select: Select<T>, db: C) -> i64 {
+    let query = sql_of(select, "1");
+    let sql = "SELECT COUNT(*) FROM ({query})";
+    let rows = fetch(db, sql, values_in(select.conditions));
+
+    return deserialize(match rows[0][0] {
+        Some(count) => count
+        None => "0"
+    });
+}
+
+# --- Pages ---
+
+# The rows in parts of `size`. The first page is 0.
+export struct Pages<T, C> {
+    select: Select<T>,
+    db: C,
+    size: i64
+}
+
+export function Select::paginate<T, C>(select: Select<T>, db: C, size: i64) -> Pages<T, C> {
+    if (size < 1i64) panic("a page has at least one row, not {size}");
+
+    return Pages<T, C> { select: select, db: db, size: size };
+}
+
+export async function Pages::fetch_page<T, C>(pages: Pages<T, C>, page: i64) -> list<T> {
+    return await pages.select.limit(pages.size).offset(page * pages.size).all(pages.db);
+}
+
+export async function Pages::num_items<T, C>(pages: Pages<T, C>) -> i64 {
+    return await pages.select.count(pages.db);
+}
+
+export async function Pages::num_pages<T, C>(pages: Pages<T, C>) -> i64 {
+    let items = await pages.num_items();
+
+    return (items + pages.size - 1i64) / pages.size;
+}
+
+# --- With the rows of another table ---
+
+export struct SelectWith<T, U> {
+    select: Select<T>
+}
+
+export struct SelectAlso<T, U> {
+    select: Select<T>
+}
+
+# Each row with those of `U` that belong to it.
+export function Select::find_with_related<U, T>(select: Select<T>) -> SelectWith<T, U> {
+    return SelectWith<T, U> { select: select };
+}
+
+# Each row with the one of `U` that it belongs to.
+export function Select::find_also_related<U, T>(select: Select<T>) -> SelectAlso<T, U> {
+    return SelectAlso<T, U> { select: select };
+}
+
+export async function SelectWith::all<T, U, C>(both: SelectWith<T, U>, db: C) -> list<tuple<T, list<U>>> {
+    return with_related<U, T, C>(await both.select.all(db), db);
+}
+
+export async function SelectAlso::all<T, U, C>(both: SelectAlso<T, U>, db: C) -> list<tuple<T, Option<U>>> {
+    let pairs = with_related<U, T, C>(await both.select.all(db), db);
+
+    return pairs.map(fn(pair: tuple<T, list<U>>) -> tuple<T, Option<U>> {
+        return (pair[0], len(pair[1]) == 0 ? None : Some(pair[1][0]));
+    });
+}
