@@ -2,7 +2,7 @@ grab { Condition, is_among, of_key, of_columns, where_sql, values_in } from "con
 grab { OnConflict, conflict_sql } from "conflict";
 grab { DbBackend, is_mysql } from "backend";
 grab { Transaction, ask, fetch } from "database";
-grab { columns_of, keys_of, table_of, places, quoted } from "table";
+grab { columns_of, is_a, keys_of, table_of, places, quoted } from "table";
 grab { field_of, has_new_key, rows_of, values_of } from "row";
 grab { Value } from "value";
 grab { FieldInfo, name_of } from "std::types";
@@ -67,7 +67,7 @@ function marks<T>(row: T, backend: DbBackend) -> string {
         _ => "NULL"
     };
     let is_new = has_new_key(row);
-    let all = columns_of<T>().map(fn(column: FieldInfo) -> string => is_new && column.alias == "PrimaryKey" ? picks : "?");
+    let all = columns_of<T>().map(fn(column: FieldInfo) -> string => is_new && is_a(column, "PrimaryKey") ? picks : "?");
 
     return "(" + join(all, ", ") + ")";
 }

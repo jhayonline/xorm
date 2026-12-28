@@ -3,7 +3,7 @@ grab { columns_of, only_key_of, table_of, quoted, place, places } from "table";
 grab { field_of, rows_of } from "row";
 grab { Value, value_of } from "value";
 grab { fetch } from "database";
-grab { name_of, id_of, FieldInfo } from "std::types";
+grab { name_of, id_of, AliasInfo, FieldInfo } from "std::types";
 grab { join } from "std::text";
 
 # How two tables are connected: a row of `T` and one of `U` go together if these are equal.
@@ -14,7 +14,9 @@ struct Ends {
 
 # The fields of `T` that say it belongs to a `U`.
 function links<T, U>() -> list<FieldInfo> {
-    let found = columns_of<T>().filter(fn(field: FieldInfo) -> bool => field.alias == "BelongsTo" && field.arguments[0] == id_of<U>());
+    let found = columns_of<T>().filter(fn(field: FieldInfo) -> bool {
+        return field.aliases.find(fn(alias: AliasInfo) -> bool => alias.name == "BelongsTo" && alias.arguments[0] == id_of<U>()) >= 0;
+    });
 
     if (len(found) > 1) {
         let names = join(found.map(fn(field: FieldInfo) -> string => "`{field.name}`"), " and ");

@@ -40,9 +40,8 @@ export struct Tag {
 
 export struct PostTag {
     table: Table = "post_tags",
-    post_id: PrimaryKey<i64>,
-    tag: BelongsTo<Tag>,
-    post: BelongsTo<Post>
+    post_id: PrimaryKey<BelongsTo<Post>>,
+    tag: PrimaryKey<BelongsTo<Tag>>
 }
 
 # Every kind of value.
@@ -105,11 +104,11 @@ async function up(m: SchemaManager) -> null {
     await m.create_table(
         NewTable::create()
             .table("post_tags")
-            .col(ColumnDef::new("post_id").big_integer().primary_key())
+            .col(ColumnDef::new("post_id").big_integer().not_null())
             .col(ColumnDef::new("tag").string().not_null())
-            .col(ColumnDef::new("post").big_integer().not_null())
+            .primary_key(Index::create().col("post_id").col("tag"))
             .foreign_key(ForeignKey::create().from("post_tags", "tag").to("tags", "name"))
-            .foreign_key(ForeignKey::create().from("post_tags", "post").to("posts", "id"))
+            .foreign_key(ForeignKey::create().from("post_tags", "post_id").to("posts", "id"))
     );
     await m.create_table(
         NewTable::create()

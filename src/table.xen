@@ -1,10 +1,16 @@
-grab { fields_of, name_of, FieldInfo } from "std::types";
+grab { fields_of, name_of, AliasInfo, FieldInfo } from "std::types";
 grab { join, replace } from "std::text";
+
+# Whether a field is a `Table`, `PrimaryKey` and so on, also inside of another: one that is a
+# `PrimaryKey<BelongsTo<User>>` is both.
+export function is_a(field: FieldInfo, alias: string) -> bool {
+    return field.aliases.find(fn(item: AliasInfo) -> bool => item.name == alias) >= 0;
+}
 
 # The name of the table that keeps rows of `T`.
 export function table_of<T>() -> string {
     for (field in fields_of<T>()) {
-        if (field.alias == "Table") {
+        if (is_a(field, "Table")) {
             return match field.default {
                 Some(name) => deserialize<string>(name)
                 None => ""
@@ -22,7 +28,7 @@ export function columns_of<T>() -> list<FieldInfo> {
 
 # More than one if the key is made of several fields.
 export function keys_of<T>() -> list<FieldInfo> {
-    let keys = columns_of<T>().filter(fn(field: FieldInfo) -> bool => field.alias == "PrimaryKey");
+    let keys = columns_of<T>().filter(fn(field: FieldInfo) -> bool => is_a(field, "PrimaryKey"));
 
     if (len(keys) == 0) panic("`{name_of<T>()}` has no field that is a `PrimaryKey`");
 

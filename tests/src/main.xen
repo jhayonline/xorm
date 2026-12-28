@@ -187,10 +187,11 @@ async function relations() -> null {
     check("posts with their user", join(both.map(fn(pair: tuple<Post, Option<User>>) -> string => match pair[1] { Some(user) => user.email None => "none" }), " "), "ama@shop.com ama@shop.com esi@home.com");
 
     for (name in ["red", "blue", "green"]) await Tag { name: name }.insert(db);
-    await PostTag { post_id: 1, tag: "red", post: first.id }.insert(db);
-    await PostTag { post_id: 2, tag: "blue", post: first.id }.insert(db);
+    await PostTag { post_id: first.id, tag: "red" }.insert(db);
+    await PostTag { post_id: first.id, tag: "blue" }.insert(db);
     let tags = await first.find_related_via<Tag, PostTag>().order_by_asc(Tag::name).all(db);
     check("through a table between", serialize(tags), "[{{\"name\":\"blue\"}},{{\"name\":\"red\"}}]");
+    check("from the other end", "{await tags[0].find_related_via<Post, PostTag>().count(db)} {await first.find_related<PostTag>().count(db)}", "1 2");
 
     let root = await Category { name: "root" }.insert(db);
     await Category { name: "leaf", parent: Some(root.id) }.insert(db);

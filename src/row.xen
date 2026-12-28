@@ -1,4 +1,4 @@
-grab { columns_of, keys_of } from "table";
+grab { columns_of, is_a, keys_of } from "table";
 grab { Value, value_of, json_of } from "value";
 grab { Answer } from "backend";
 grab { FieldInfo, name_of } from "std::types";
@@ -26,7 +26,7 @@ export function has_new_key<T>(row: T) -> bool {
 # What to save for each column, without a key that the database picks.
 export function values_of<T>(row: T) -> list<Value> {
     let is_new = has_new_key(row);
-    let columns = columns_of<T>().filter(fn(column: FieldInfo) -> bool => !is_new || column.alias != "PrimaryKey");
+    let columns = columns_of<T>().filter(fn(column: FieldInfo) -> bool => !is_new || !is_a(column, "PrimaryKey"));
 
     return columns.map(fn(column: FieldInfo) -> Value => value_of(field_of(row, column.name), column.holds));
 }
