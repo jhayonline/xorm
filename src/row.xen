@@ -1,8 +1,9 @@
 grab { columns_of, keys_of } from "table";
 grab { Value, value_of, json_of } from "value";
-grab { FieldInfo } from "std::types";
+grab { Answer } from "backend";
+grab { FieldInfo, name_of } from "std::types";
 grab { parse_or_panic, get } from "std::json";
-grab { join } from "std::text";
+grab { join, slice, split, starts_with } from "std::text";
 
 # The JSON of one field of a row.
 export function field_of<T>(row: T, name: string) -> string {
@@ -15,29 +16,81 @@ export function field_of<T>(row: T, name: string) -> string {
     };
 }
 
-# What to save for each column. If the key is a single whole number and is 0, the row is new
-# and the database picks its key.
+# If the key is a single whole number and is 0, the row is new and the database picks its key.
+export function has_new_key<T>(row: T) -> bool {
+    let keys = keys_of<T>();
+
+    return len(keys) == 1 && field_of(row, keys[0].name) == "0";
+}
+
+# What to save for each column, without a key that the database picks.
 export function values_of<T>(row: T) -> list<Value> {
-    let has_one_key = len(keys_of<T>()) == 1;
+    let is_new = has_new_key(row);
+    let columns = columns_of<T>().filter(fn(column: FieldInfo) -> bool => !is_new || column.alias != "PrimaryKey");
 
-    return columns_of<T>().map(fn(column: FieldInfo) -> Value {
-        let json = field_of(row, column.name);
-        if (has_one_key && column.alias == "PrimaryKey" && json == "0") return Value::Nothing;
-
-        return value_of(json, column.holds);
-    });
+    return columns.map(fn(column: FieldInfo) -> Value => value_of(field_of(row, column.name), column.holds));
 }
 
 # Rows with the columns of `T`, in the order of its fields.
 export function rows_of<T>(rows: list<list<Option<string>>>) -> list<T> {
+    return rows_at<T>(rows, range(0, len(columns_of<T>())));
+}
+
+# Rows with a column for each field of `T`, wherever it is.
+export function rows_named<T>(answer: Answer) -> list<T> {
+    let found = columns_of<T>().map(fn(column: FieldInfo) -> i32 {
+        let place = answer.columns.find(fn(name: string) -> bool => name == column.name);
+        if (place < 0) panic("the query gives no column `{column.name}`, which `{name_of<T>()}` needs");
+
+        return place;
+    });
+
+    return rows_at<T>(answer.rows, found);
+}
+
+# `found` has the column of each field.
+function rows_at<T>(rows: list<list<Option<string>>>, found: list<i32>) -> list<T> {
     let columns = columns_of<T>();
     let names = columns.map(fn(column: FieldInfo) -> string => serialize(column.name));
     let objects = rows.map(fn(row: list<Option<string>>) -> string {
         let mut fields: list<string> = [];
-        for (i in range(0, len(columns))) fields = fields.append("{names[i]}:{json_of(row[i], columns[i].holds)}");
+        for (i in range(0, len(columns))) fields = fields.append("{names[i]}:{json_of(row[found[i]], columns[i].holds)}");
 
         return "{{" + join(fields, ",") + "}}";
     });
 
     return deserialize("[" + join(objects, ",") + "]");
+}
+
+# Rows as tuples, or as single values if there is one column.
+export function tuples_of<T>(answer: Answer) -> list<T> {
+    let whole = name_of<T>();
+    let is_tuple = starts_with(whole, "(");
+    let kinds = is_tuple ? types_in(slice(whole, 1, len(whole) - 1)) : [whole];
+    if (len(kinds) != len(answer.columns)) panic("the query gives {len(answer.columns)} columns, and `{whole}` has {len(kinds)}");
+
+    let rows = answer.rows.map(fn(row: list<Option<string>>) -> string {
+        let values = join(range(0, len(kinds)).map(fn(i: i32) -> string => json_of(row[i], kinds[i])), ",");
+
+        return is_tuple ? "[" + values + "]" : values;
+    });
+
+    return deserialize("[" + join(rows, ",") + "]");
+}
+
+# The types in `string, map<string, i64>, i32`.
+function types_in(text: string) -> list<string> {
+    let mut found: list<string> = [];
+    let mut open = 0;
+    let mut part = "";
+    for (piece in split(text, ", ")) {
+        part = part == "" ? piece : part + ", " + piece;
+        open = open + len(split(piece, "<")) - len(split(piece, ">")) + len(split(piece, "(")) - len(split(piece, ")"));
+        if (open == 0) {
+            found = found.append(part);
+            part = "";
+        }
+    }
+
+    return found;
 }
