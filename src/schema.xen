@@ -20,7 +20,8 @@ export enum ColumnType {
     Date,
     DateTime,
     TimestampWithTimeZone,
-    Json
+    Json,
+    JsonBinary
 }
 
 # What a column has when a row doesn't say.
@@ -123,6 +124,11 @@ export function ColumnDef::timestamp_with_time_zone(column: ColumnDef) -> Column
 
 export function ColumnDef::json(column: ColumnDef) -> ColumnDef {
     return of_type(column, ColumnType::Json);
+}
+
+# In Postgres `jsonb`, which can be compared and have an index. The same as `json` in the others.
+export function ColumnDef::json_binary(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::JsonBinary);
 }
 
 export function ColumnDef::not_null(column: ColumnDef) -> ColumnDef {
@@ -233,6 +239,30 @@ export function ForeignKeyCreate::on_update(key: ForeignKeyCreate, action: Forei
     return next;
 }
 
+# A key to take away. SQLite can't add or drop one after the table is there.
+export struct ForeignKeyDrop {
+    name: string = "",
+    table: string = ""
+}
+
+export function ForeignKey::drop() -> ForeignKeyDrop {
+    return ForeignKeyDrop {};
+}
+
+export function ForeignKeyDrop::name(key: ForeignKeyDrop, name: string) -> ForeignKeyDrop {
+    let mut next = key;
+    next.name = name;
+
+    return next;
+}
+
+export function ForeignKeyDrop::table<T>(key: ForeignKeyDrop, table: T) -> ForeignKeyDrop {
+    let mut next = key;
+    next.table = identifier(table);
+
+    return next;
+}
+
 # --- Indexes ---
 
 export struct Index {}
@@ -247,6 +277,8 @@ export struct IndexCreate {
 
 export struct IndexDrop {
     name: string = "",
+    # MySQL has to know it.
+    table: string = "",
     can_miss: bool = false
 }
 
@@ -296,6 +328,13 @@ export function IndexCreate::if_not_exists(index: IndexCreate) -> IndexCreate {
 export function IndexDrop::name(index: IndexDrop, name: string) -> IndexDrop {
     let mut next = index;
     next.name = name;
+
+    return next;
+}
+
+export function IndexDrop::table<T>(index: IndexDrop, table: T) -> IndexDrop {
+    let mut next = index;
+    next.table = identifier(table);
 
     return next;
 }
@@ -389,6 +428,7 @@ export struct RenameColumn {
 
 export enum TableChange {
     Add(ColumnDef),
+    Modify(ColumnDef),
     Drop(string),
     Rename(RenameColumn)
 }
@@ -418,6 +458,11 @@ function with_change(alter: TableAlter, change: TableChange) -> TableAlter {
 
 export function TableAlter::add_column(alter: TableAlter, column: ColumnDef) -> TableAlter {
     return with_change(alter, TableChange::Add(column));
+}
+
+# Gives a column another type, another default, or nulls or none. SQLite can't.
+export function TableAlter::modify_column(alter: TableAlter, column: ColumnDef) -> TableAlter {
+    return with_change(alter, TableChange::Modify(column));
 }
 
 export function TableAlter::drop_column<C>(alter: TableAlter, column: C) -> TableAlter {
