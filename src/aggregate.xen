@@ -1,0 +1,41 @@
+grab { Condition } from "condition";
+grab { value_of } from "value";
+grab { name_of } from "std::types";
+
+# Something that the database works out from many rows of `T`, such as `User::age.max()`.
+export struct Aggregate<T> {
+    sql: string
+}
+
+export enum Order {
+    Asc,
+    Desc
+}
+
+function measured<T, V>(aggregate: Aggregate<T>, operator: string, value: V) -> Condition<T> {
+    return Condition<T> { sql: "{aggregate.sql} {operator} ?", values: [value_of(serialize(value), name_of<V>())] };
+}
+
+export function Aggregate::eq<T, V>(aggregate: Aggregate<T>, value: V) -> Condition<T> {
+    return measured(aggregate, "=", value);
+}
+
+export function Aggregate::ne<T, V>(aggregate: Aggregate<T>, value: V) -> Condition<T> {
+    return measured(aggregate, "<>", value);
+}
+
+export function Aggregate::gt<T, V>(aggregate: Aggregate<T>, value: V) -> Condition<T> {
+    return measured(aggregate, ">", value);
+}
+
+export function Aggregate::gte<T, V>(aggregate: Aggregate<T>, value: V) -> Condition<T> {
+    return measured(aggregate, ">=", value);
+}
+
+export function Aggregate::lt<T, V>(aggregate: Aggregate<T>, value: V) -> Condition<T> {
+    return measured(aggregate, "<", value);
+}
+
+export function Aggregate::lte<T, V>(aggregate: Aggregate<T>, value: V) -> Condition<T> {
+    return measured(aggregate, "<=", value);
+}

@@ -1,8 +1,12 @@
-grab { Condition, where_sql, values_in } from "condition";
-grab { table_of, quoted, place, places } from "table";
+grab { Condition, joined, where_sql, values_in } from "condition";
+grab { columns_of, table_of, quoted, place, places } from "table";
+grab { Aggregate, Order } from "aggregate";
+grab { Value } from "value";
+grab { FieldInfo, name_of } from "std::types";
 grab { with_related } from "relation";
-grab { fetch } from "database";
-grab { rows_of } from "row";
+grab { ask, fetch } from "database";
+grab { Answer, DbBackend } from "backend";
+grab { rows_named, rows_of, tuples_of } from "row";
 grab { join, parse_i64 } from "std::text";
 
 # A query for rows of `T`. Each step gives a new one, and `one`, `all` or `count` runs it.
@@ -36,6 +40,7 @@ export function Select::order_by_desc<T, V>(select: Select<T>, field: Field<T, V
 
 export function Select::limit<T>(select: Select<T>, most: i64) -> Select<T> {
     let mut next = select;
+    if (most < 0i64) panic("a query can't give {most} rows");
     next.most = Some(most);
 
     return next;
@@ -48,20 +53,33 @@ export function Select::offset<T>(select: Select<T>, skip: i64) -> Select<T> {
     return next;
 }
 
-function sql_of<T>(select: Select<T>, what: string) -> string {
-    let order = len(select.order) == 0 ? "" : " ORDER BY " + join(select.order, ", ");
-    # In SQLite, -1 is no limit.
-    let most = match select.most {
-        Some(most) => most
-        None => -1i64
-    };
-    let part = most < 0i64 && select.skip == 0i64 ? "" : " LIMIT {most} OFFSET {select.skip}";
+function order_sql<T>(select: Select<T>) -> string {
+    return len(select.order) == 0 ? "" : " ORDER BY " + join(select.order, ", ");
+}
 
-    return "SELECT {what} FROM {quoted(table_of<T>())}{where_sql(select.conditions)}{order}{part}";
+function page_sql<T>(select: Select<T>, backend: DbBackend) -> string {
+    if (select.skip < 0i64) panic("a query can't skip {select.skip} rows");
+
+    # Only Postgres can skip rows without a limit. For the others this is as good as none.
+    let otherwise = match backend {
+        Sqlite => " LIMIT -1"
+        Postgres => ""
+        MySql => " LIMIT 9223372036854775807"
+    };
+    let most = match select.most {
+        Some(most) => " LIMIT {most}"
+        None => select.skip == 0i64 ? "" : otherwise
+    };
+
+    return select.skip == 0i64 ? most : "{most} OFFSET {select.skip}";
+}
+
+function sql_of<T>(select: Select<T>, what: string, backend: DbBackend) -> string {
+    return "SELECT {what} FROM {quoted(table_of<T>())}{where_sql(select.conditions)}{order_sql(select)}{page_sql(select, backend)}";
 }
 
 export async function Select::all<T, C>(select: Select<T>, db: C) -> list<T> {
-    return rows_of<T>(fetch(db, sql_of(select, places<T>()), values_in(select.conditions)));
+    return rows_of<T>(fetch(db, sql_of(select, places<T>(), db.get_database_backend()), values_in(select.conditions)));
 }
 
 export async function Select::one<T, C>(select: Select<T>, db: C) -> Option<T> {
@@ -71,14 +89,172 @@ export async function Select::one<T, C>(select: Select<T>, db: C) -> Option<T> {
 }
 
 export async function Select::count<T, C>(select: Select<T>, db: C) -> i64 {
-    let query = sql_of(select, "1");
-    let sql = "SELECT COUNT(*) FROM ({query})";
+    let query = sql_of(select, "1", db.get_database_backend());
+    let sql = "SELECT COUNT(*) FROM ({query}) AS found";
     let rows = fetch(db, sql, values_in(select.conditions));
 
     return deserialize(match rows[0][0] {
         Some(count) => count
         None => "0"
     });
+}
+
+# --- Only some columns ---
+
+export function Select::select_only<T>(select: Select<T>) -> SelectOnly<T> {
+    return SelectOnly<T> { select: select };
+}
+
+# Only the columns that `M` has fields for.
+export function Select::into_partial_model<M, T>(select: Select<T>) -> Query<T, M> {
+    let known = columns_of<T>().map(fn(column: FieldInfo) -> string => column.name);
+    let mut only = select.select_only();
+    for (field in columns_of<M>()) {
+        if (!contains(known, field.name)) panic("`{name_of<T>()}` has no `{field.name}`, which `{name_of<M>()}` asks for");
+        only = only.with_place(field.name);
+    }
+
+    return only.into_model<M>();
+}
+
+# A query for some columns, or for what the database works out from many rows:
+#
+#     User::find().select_only().column(User::role).column_as(User::id.count(), "count").group_by(User::role)
+export struct SelectOnly<T> {
+    select: Select<T>,
+    columns: list<string> = [],
+    groups: list<string> = [],
+    having: list<Condition<T>> = []
+}
+
+function with_column<T>(only: SelectOnly<T>, sql: string) -> SelectOnly<T> {
+    let mut next = only;
+    next.columns = only.columns + [sql];
+
+    return next;
+}
+
+export function SelectOnly::column<T, V>(only: SelectOnly<T>, field: Field<T, V>) -> SelectOnly<T> {
+    return only.with_place(field.name);
+}
+
+export function SelectOnly::with_place<T>(only: SelectOnly<T>, name: string) -> SelectOnly<T> {
+    return with_column(only, place<T>(name));
+}
+
+# With a name for it, which is the one of the field that gets it.
+export function SelectOnly::column_as<T>(only: SelectOnly<T>, aggregate: Aggregate<T>, name: string) -> SelectOnly<T> {
+    return with_column(only, "{aggregate.sql} AS {quoted(name)}");
+}
+
+export function SelectOnly::group_by<T, V>(only: SelectOnly<T>, field: Field<T, V>) -> SelectOnly<T> {
+    let mut next = only;
+    next.groups = only.groups + [place<T>(field.name)];
+
+    return next;
+}
+
+# What has to be true of a group.
+export function SelectOnly::having<T>(only: SelectOnly<T>, condition: Condition<T>) -> SelectOnly<T> {
+    let mut next = only;
+    next.having = only.having + [condition];
+
+    return next;
+}
+
+function with_select<T>(only: SelectOnly<T>, select: Select<T>) -> SelectOnly<T> {
+    let mut next = only;
+    next.select = select;
+
+    return next;
+}
+
+export function SelectOnly::filter<T>(only: SelectOnly<T>, condition: Condition<T>) -> SelectOnly<T> {
+    return with_select(only, only.select.filter(condition));
+}
+
+export function SelectOnly::order_by_asc<T, V>(only: SelectOnly<T>, field: Field<T, V>) -> SelectOnly<T> {
+    return with_select(only, only.select.order_by_asc(field));
+}
+
+export function SelectOnly::order_by_desc<T, V>(only: SelectOnly<T>, field: Field<T, V>) -> SelectOnly<T> {
+    return with_select(only, only.select.order_by_desc(field));
+}
+
+export function SelectOnly::order_by<T>(only: SelectOnly<T>, aggregate: Aggregate<T>, order: Order) -> SelectOnly<T> {
+    let mut select = only.select;
+    let direction = match order {
+        Asc => "ASC"
+        Desc => "DESC"
+    };
+    select.order = select.order + ["{aggregate.sql} {direction}"];
+
+    return with_select(only, select);
+}
+
+export function SelectOnly::limit<T>(only: SelectOnly<T>, most: i64) -> SelectOnly<T> {
+    return with_select(only, only.select.limit(most));
+}
+
+export function SelectOnly::offset<T>(only: SelectOnly<T>, skip: i64) -> SelectOnly<T> {
+    return with_select(only, only.select.offset(skip));
+}
+
+function columns_sql<T>(only: SelectOnly<T>, backend: DbBackend) -> string {
+    if (len(only.columns) == 0) panic("`select_only` selects nothing yet: say what with `column` or `column_as`");
+
+    let select = only.select;
+    let groups = len(only.groups) == 0 ? "" : " GROUP BY " + join(only.groups, ", ");
+    let having = joined(" HAVING ", only.having);
+    let listed = join(only.columns, ", ");
+    let end = "{groups}{having}{order_sql(select)}{page_sql(select, backend)}";
+
+    return "SELECT {listed} FROM {quoted(table_of<T>())}{where_sql(select.conditions)}{end}";
+}
+
+# --- What the rows become ---
+
+# Rows as `M`, whose fields have the names of the columns.
+export struct Query<T, M> {
+    only: SelectOnly<T>
+}
+
+# Rows as tuples, or as single values.
+export struct TupleQuery<T, M> {
+    only: SelectOnly<T>
+}
+
+export function SelectOnly::into_model<M, T>(only: SelectOnly<T>) -> Query<T, M> {
+    return Query<T, M> { only: only };
+}
+
+# The columns in their order: `into_tuple<tuple<string, i64>>()`, or `into_tuple<i64>()` for one.
+export function SelectOnly::into_tuple<M, T>(only: SelectOnly<T>) -> TupleQuery<T, M> {
+    return TupleQuery<T, M> { only: only };
+}
+
+function answer_to<T, C>(only: SelectOnly<T>, db: C) -> Answer {
+    return ask(db, columns_sql(only, db.get_database_backend()), values_in(only.select.conditions) + values_in(only.having));
+}
+
+export async function Query::all<T, M, C>(query: Query<T, M>, db: C) -> list<M> {
+    return rows_named<M>(answer_to(query.only, db));
+}
+
+export async function Query::one<T, M, C>(query: Query<T, M>, db: C) -> Option<M> {
+    let rows = rows_named<M>(answer_to(query.only.limit(1i64), db));
+
+    return len(rows) == 0 ? None : Some(rows[0]);
+}
+
+export async function TupleQuery::all<T, M, C>(query: TupleQuery<T, M>, db: C) -> list<M> {
+    return tuples_of<M>(answer_to(query.only, db));
+}
+
+export async function TupleQuery::one<T, M, C>(query: TupleQuery<T, M>, db: C) -> Option<M> {
+    let rows = tuples_of<M>(answer_to(query.only.limit(1i64), db));
+
+    return len(rows) == 0 ? None : Some(rows[0]);
 }
 
 # --- Pages ---
