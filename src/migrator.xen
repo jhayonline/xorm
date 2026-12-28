@@ -67,7 +67,7 @@ function check_all(applied: list<Applied>, migrations: list<Migration>) -> null 
 
         let now = seen[item.version];
         if (now != "" && item.checksum != "" && now != item.checksum) {
-            panic("`{item.version}` was changed after it ran. Put it back and write a new migration for the change, or take it back with `ace migrate down` before you edit it");
+            panic("`{item.version}` was changed after it ran. Put it back and write a new migration for the change, or take it back with `ace xorm migrate down` before you edit it");
         }
     }
 }

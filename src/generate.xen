@@ -6,7 +6,7 @@ grab { exists, read, write } from "std::fs";
 grab { write_stderr } from "std::io";
 grab { ends_with, join, lower, slice, split, starts_with, upper } from "std::text";
 
-# The program that `ace generate entity` starts in the folder of the project. It writes a
+# The program that `ace xorm entities` starts in the folder of the project. It writes a
 # struct for every table of the database into a file.
 export async function run_cli() -> i32 {
     try {
@@ -20,11 +20,11 @@ export async function run_cli() -> i32 {
     return 0;
 }
 
-const MARK: string = "# Written by `ace generate entity`";
+const MARK: string = "# Written by `ace xorm entities`";
 
 async function write_entities(path: string) -> null {
     let before = exists(path) ? text_in(path) : MARK;
-    if (!starts_with(before, MARK)) panic("`{path}` isn't a file that this command wrote, so it stays as it is: move it, or say where to write, as in `ace generate entity src/tables.xen`");
+    if (!starts_with(before, "# Written by `ace ")) panic("`{path}` isn't a file that this command wrote, so it stays as it is: move it, or say where to write, as in `ace xorm entities src/tables.xen`");
 
     let db = await Database::connect_with(ConnectOptions { url: database_url(), max_connections: 1 });
     let tables = await tables_in(db);

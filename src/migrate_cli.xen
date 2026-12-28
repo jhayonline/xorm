@@ -8,7 +8,7 @@ grab { sha256 } from "std::crypto";
 grab { to_base64 } from "std::bytes";
 grab { join, parse_i64, split, starts_with, trim } from "std::text";
 
-# The program that `ace migrate` starts in the folder of the project:
+# The program that `ace xorm migrate` starts in the folder of the project:
 #
 #     migration up|down|status|fresh|refresh|reset [steps]
 export async function run_cli(migrations: list<Migration>) -> i32 {

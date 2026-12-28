@@ -1,7 +1,7 @@
 grab { Database, fetch } from "database";
 grab { lower, replace, slice, split, starts_with } from "std::text";
 
-# What the tables of a database look like, as `ace generate entity` needs it.
+# What the tables of a database look like, as `ace xorm entities` needs it.
 
 export struct ColumnInfo {
     name: string,

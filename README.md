@@ -69,7 +69,7 @@ struct PostTag {
 | `string`, an `enum` | `TEXT` | `text`, `varchar`, an enum | `TEXT`, `VARCHAR`, `ENUM` |
 | a list, map or other struct | `TEXT`, with JSON | `json`, `jsonb` | `JSON` |
 
-[Migrations](#migrations) make the tables, and `ace generate entity` makes
+[Migrations](#migrations) make the tables, and `ace xorm entities` makes
 [entities from tables](#entities-from-a-database) that are there. `db.execute_unprepared("CREATE TABLE ...")` runs SQL as
 it is.
 
@@ -229,8 +229,8 @@ A migration is a file with a change to the tables, and how to take it back. They
 SeaORM. [ace](https://github.com/jhayonline/ace) makes one and runs it:
 
 ```sh
-ace migrate generate create_products
-ace migrate
+ace xorm generate create_products
+ace xorm migrate
 ```
 
 ```xenith
@@ -276,11 +276,11 @@ The names come from the enum: `Products::Table` is `products` and `Products::Cat
 
 | Command | What it does |
 |---|---|
-| `ace migrate`, `ace migrate up [n]` | runs those that haven't run yet, or the next `n` |
-| `ace migrate down [n]` | takes back the last one, or the last `n` |
-| `ace migrate status` | lists them |
-| `ace migrate fresh` | **drops every table with its rows**, and runs all |
-| `ace migrate reset`, `ace migrate refresh` | takes back all, and with `refresh` runs them again |
+| `ace xorm migrate`, `ace xorm migrate up [n]` | runs those that haven't run yet, or the next `n` |
+| `ace xorm migrate down [n]` | takes back the last one, or the last `n` |
+| `ace xorm migrate status` | lists them |
+| `ace xorm migrate fresh` | **drops every table with its rows**, and runs all |
+| `ace xorm migrate reset`, `ace xorm migrate refresh` | takes back all, and with `refresh` runs them again |
 
 The address comes from `DATABASE_URL`, in the environment or in a file `.env` in the project:
 `DATABASE_URL=postgres://ama:secret@localhost/shop`.
@@ -297,7 +297,7 @@ The address comes from `DATABASE_URL`, in the environment or in a file `.env` in
 - SQLite can't change a column or the foreign keys of a table that is there.
 - MySQL needs the table to drop an index: `Index::drop().name("idx_name").table(Products::Table)`.
 - If several servers start at once, each migration still runs once.
-- A file that changed after it ran stops `ace migrate up`, because databases would differ. Comments
+- A file that changed after it ran stops `ace xorm migrate up`, because databases would differ. Comments
   may change.
 
 A program can run them when it starts. Add `migration = { path = "migration" }` to its
@@ -313,12 +313,12 @@ await Migrator::up(db, migrations(), None);
 ## Entities from a database
 
 ```sh
-ace generate entity
+ace xorm entities
 ```
 
 This reads the tables of the database in `DATABASE_URL` and writes a struct for each into
 `src/entities.xen`, with its keys, unique columns, relations and enums. Another file can come after
-it: `ace generate entity src/tables.xen`. It writes over what it wrote before, and never over a
+it: `ace xorm entities src/tables.xen`. It writes over what it wrote before, and never over a
 file of yours. A comment says which columns and tables it left out, and why.
 
 ## Connections

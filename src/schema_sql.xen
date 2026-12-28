@@ -17,7 +17,7 @@ function type_sql(kind: ColumnType, backend: DbBackend) -> string {
 }
 
 # SQLite only looks for a word such as `TEXT` in a type. The rest says what is in it, for
-# people and for `ace generate entity`.
+# people and for `ace xorm entities`.
 function sqlite_type(kind: ColumnType) -> string {
     return match kind {
         Uuid => "UUID_TEXT"
