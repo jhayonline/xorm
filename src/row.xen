@@ -50,6 +50,8 @@ export function rows_named<T>(answer: Answer) -> list<T> {
 
 # `found` has the column of each field.
 function rows_at<T>(rows: list<list<Option<string>>>, found: list<i32>) -> list<T> {
+    if (len(rows) == 0) return [];
+
     let columns = columns_of<T>();
     let names = columns.map(fn(column: FieldInfo) -> string => serialize(column.name));
     let objects = rows.map(fn(row: list<Option<string>>) -> string {
