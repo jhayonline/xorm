@@ -1,5 +1,7 @@
 grab { Database, Transaction, fetch } from "database";
 grab { SchemaManager } from "manager";
+grab { alone } from "lock";
+grab { DbBackend } from "backend";
 grab { Value } from "value";
 grab { quoted } from "table";
 grab { DateTime, monotonic_millis } from "std::time";
@@ -24,7 +26,11 @@ export struct Migrator {}
 type Report = fn(string) -> null;
 
 # Where a database remembers what ran.
-const TABLE: string = "CREATE TABLE IF NOT EXISTS xorm_migrations (version TEXT NOT NULL PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)";
+const TABLE: string = "CREATE TABLE IF NOT EXISTS xorm_migrations (version VARCHAR(255) NOT NULL PRIMARY KEY, checksum VARCHAR(64) NOT NULL, applied_at VARCHAR(32) NOT NULL)";
+
+async function make_table(db: Database) -> null {
+    await alone(db, async fn(tx: Transaction) -> null { await tx.execute_unprepared(TABLE); });
+}
 
 struct Applied {
     version: string,
@@ -66,11 +72,11 @@ function check_all(applied: list<Applied>, migrations: list<Migration>) -> null 
     }
 }
 
-# Does the work of one migration if nobody else did it in the meantime. The transaction is
-# the only one that can write, so of several servers that start at once one runs it.
+# Does the work of one migration if nobody else did it in the meantime: of several servers
+# that start at once, one runs it.
 async function apply(db: Database, migration: Migration, report: Report) -> null {
     let start = monotonic_millis();
-    let done = await db.transaction(async fn(tx: Transaction) -> bool {
+    let done = await alone(db, async fn(tx: Transaction) -> bool {
         if (is_applied(applied_in(tx), migration.name)) return false;
 
         let up = migration.up;
@@ -87,7 +93,7 @@ async function apply(db: Database, migration: Migration, report: Report) -> null
 
 async function revert(db: Database, migration: Migration, report: Report) -> null {
     let start = monotonic_millis();
-    let done = await db.transaction(async fn(tx: Transaction) -> bool {
+    let done = await alone(db, async fn(tx: Transaction) -> bool {
         if (!is_applied(applied_in(tx), migration.name)) return false;
 
         let down = migration.down;
@@ -101,11 +107,15 @@ async function revert(db: Database, migration: Migration, report: Report) -> nul
 }
 
 # An error says which migration it is from.
-async function run_one(migration: Migration, work: Task<null>) -> null {
+async function run_one(db: Database, migration: Migration, work: Task<null>) -> null {
     try {
         await work;
     } catch (error) {
-        panic("{migration.name}: {error.message}. Nothing of it was kept");
+        let kept = match db.get_database_backend() {
+            MySql => "MySQL can't undo changes to tables, so look at what it did before this"
+            _ => "Nothing of it was kept"
+        };
+        panic("{migration.name}: {error.message}. {kept}");
     }
 }
 
@@ -119,13 +129,13 @@ export async function Migrator::up(db: Database, migrations: list<Migration>, st
 }
 
 export async function Migrator::up_with(db: Database, migrations: list<Migration>, steps: Option<i32>, report: fn(string) -> null) -> i32 {
-    await db.execute_unprepared(TABLE);
+    await make_table(db);
     let applied = applied_in(db);
     check_all(applied, migrations);
 
     let mut pending = migrations.filter(fn(item: Migration) -> bool => !is_applied(applied, item.name));
     pending = first(pending, steps);
-    for (migration in pending) await run_one(migration, apply(db, migration, report));
+    for (migration in pending) await run_one(db, migration, apply(db, migration, report));
 
     return len(pending);
 }
@@ -136,7 +146,7 @@ export async function Migrator::down(db: Database, migrations: list<Migration>, 
 }
 
 export async function Migrator::down_with(db: Database, migrations: list<Migration>, steps: Option<i32>, report: fn(string) -> null) -> i32 {
-    await db.execute_unprepared(TABLE);
+    await make_table(db);
     let applied = applied_in(db);
     let mut there: list<Migration> = [];
     for (migration in migrations) if (is_applied(applied, migration.name)) there = [migration] + there;
@@ -146,7 +156,7 @@ export async function Migrator::down_with(db: Database, migrations: list<Migrati
     }
 
     there = first(there, steps);
-    for (migration in there) await run_one(migration, revert(db, migration, report));
+    for (migration in there) await run_one(db, migration, revert(db, migration, report));
 
     return len(there);
 }
@@ -162,7 +172,7 @@ function first(migrations: list<Migration>, steps: Option<i32>) -> list<Migratio
 }
 
 export async function Migrator::status(db: Database, migrations: list<Migration>) -> list<MigrationStatus> {
-    await db.execute_unprepared(TABLE);
+    await make_table(db);
     let applied = applied_in(db);
 
     return migrations.map(fn(item: Migration) -> MigrationStatus => MigrationStatus {
@@ -179,21 +189,56 @@ export async function Migrator::fresh(db: Database, migrations: list<Migration>)
 }
 
 export async function drop_everything(db: Database) -> null {
-    await db.transaction(async fn(tx: Transaction) -> null {
-        # Rows that belong to each other can go in any order then.
-        await tx.execute_unprepared("PRAGMA defer_foreign_keys = ON");
-
-        for (kind in ["trigger", "view"]) {
-            for (name in names_of(tx, kind)) await tx.execute_unprepared("DROP {kind} {quoted(name)}");
+    await alone(db, async fn(tx: Transaction) -> null {
+        match tx.get_database_backend() {
+            Sqlite => await drop_all_in_sqlite(tx)
+            Postgres => await drop_all_in_postgres(tx)
+            MySql => await drop_all_in_mysql(tx)
         }
-        let tables = names_of(tx, "table");
-        for (name in tables) await tx.execute_unprepared("DELETE FROM {quoted(name)}");
-        for (name in tables) await tx.execute_unprepared("DROP TABLE {quoted(name)}");
     });
 }
 
-function names_of(tx: Transaction, kind: string) -> list<string> {
-    let rows = fetch(tx, "SELECT name FROM sqlite_master WHERE type = ? AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'", [Value::Text(kind)]);
+function names_from(tx: Transaction, sql: string) -> list<string> {
+    return fetch(tx, sql, []).map(fn(row: list<Option<string>>) -> string => quoted(text_of(row[0])));
+}
 
-    return rows.map(fn(row: list<Option<string>>) -> string => text_of(row[0]));
+async function drop_all_in_sqlite(tx: Transaction) -> null {
+    # Rows that belong to each other can go in any order then.
+    await tx.execute_unprepared("PRAGMA defer_foreign_keys = ON");
+
+    for (kind in ["trigger", "view"]) {
+        for (name in names_from(tx, "SELECT name FROM sqlite_master WHERE type = '{kind}'")) await tx.execute_unprepared("DROP {kind} {name}");
+    }
+    let tables = names_from(tx, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'");
+    for (name in tables) await tx.execute_unprepared("DELETE FROM {name}");
+    for (name in tables) await tx.execute_unprepared("DROP TABLE {name}");
+}
+
+# What an extension brought stays.
+const POSTGRES_NAMES: string = "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = current_schema() AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')";
+const POSTGRES_ENUMS: string = "SELECT t.typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+    WHERE n.nspname = current_schema() AND t.typtype = 'e' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid AND d.deptype = 'e')";
+
+async function drop_all_in_postgres(tx: Transaction) -> null {
+    for (name in names_from(tx, "{POSTGRES_NAMES} AND c.relkind = 'v'")) await tx.execute_unprepared("DROP VIEW IF EXISTS {name} CASCADE");
+    for (name in names_from(tx, "{POSTGRES_NAMES} AND c.relkind = 'm'")) await tx.execute_unprepared("DROP MATERIALIZED VIEW IF EXISTS {name} CASCADE");
+    for (name in names_from(tx, "{POSTGRES_NAMES} AND c.relkind IN ('r', 'p')")) await tx.execute_unprepared("DROP TABLE IF EXISTS {name} CASCADE");
+    for (name in names_from(tx, POSTGRES_ENUMS)) await tx.execute_unprepared("DROP TYPE {name} CASCADE");
+}
+
+async function drop_all_in_mysql(tx: Transaction) -> null {
+    let names = "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type";
+    let views = names_from(tx, "{names} = 'VIEW'");
+    let tables = names_from(tx, "{names} = 'BASE TABLE'");
+    # Tables that belong to each other can go in any order then.
+    await tx.execute_unprepared("SET FOREIGN_KEY_CHECKS = 0");
+    try {
+        for (name in views) await tx.execute_unprepared("DROP VIEW {name}");
+        for (name in tables) await tx.execute_unprepared("DROP TABLE {name}");
+    } catch (error) {
+        await tx.execute_unprepared("SET FOREIGN_KEY_CHECKS = 1");
+        panic(error.message);
+    }
+    await tx.execute_unprepared("SET FOREIGN_KEY_CHECKS = 1");
 }

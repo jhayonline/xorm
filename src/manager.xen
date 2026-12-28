@@ -1,5 +1,6 @@
-grab { IndexCreate, IndexDrop, TableAlter, TableCreate, TableDrop, TableRename, TableTruncate } from "schema";
-grab { create_index_sql, create_table_sql, drop_index_sql, drop_table_sql, alter_table_sql, rename_table_sql, truncate_table_sql } from "sqlite";
+grab { ForeignKeyCreate, ForeignKeyDrop, IndexCreate, IndexDrop, TableAlter, TableCreate, TableDrop, TableRename, TableTruncate } from "schema";
+grab { alter_table_sql, create_foreign_key_sql, create_index_sql, create_table_sql, drop_foreign_key_sql, drop_index_sql, drop_table_sql, index_table, rename_table_sql, truncate_table_sql } from "schema_sql";
+grab { DbBackend } from "backend";
 grab { Transaction, fetch } from "database";
 grab { Value } from "value";
 grab { identifier } from "identifier";
@@ -9,8 +10,17 @@ export struct SchemaManager {
     tx: Transaction
 }
 
+export function SchemaManager::get_database_backend(m: SchemaManager) -> DbBackend {
+    return m.tx.get_database_backend();
+}
+
+# For queries with entities, or for SQL of your own.
+export function SchemaManager::get_connection(m: SchemaManager) -> Transaction {
+    return m.tx;
+}
+
 export async function SchemaManager::create_table(m: SchemaManager, table: TableCreate) -> null {
-    await m.tx.execute_unprepared(create_table_sql(table));
+    await m.tx.execute_unprepared(create_table_sql(table, m.get_database_backend()));
 }
 
 export async function SchemaManager::drop_table(m: SchemaManager, table: TableDrop) -> null {
@@ -18,7 +28,7 @@ export async function SchemaManager::drop_table(m: SchemaManager, table: TableDr
 }
 
 export async function SchemaManager::alter_table(m: SchemaManager, table: TableAlter) -> null {
-    for (sql in alter_table_sql(table)) await m.tx.execute_unprepared(sql);
+    for (sql in alter_table_sql(table, m.get_database_backend())) await m.tx.execute_unprepared(sql);
 }
 
 export async function SchemaManager::rename_table(m: SchemaManager, table: TableRename) -> null {
@@ -26,30 +36,63 @@ export async function SchemaManager::rename_table(m: SchemaManager, table: Table
 }
 
 export async function SchemaManager::truncate_table(m: SchemaManager, table: TableTruncate) -> null {
-    await m.tx.execute_unprepared(truncate_table_sql(table));
+    await m.tx.execute_unprepared(truncate_table_sql(table, m.get_database_backend()));
+}
+
+export async function SchemaManager::create_foreign_key(m: SchemaManager, key: ForeignKeyCreate) -> null {
+    await m.tx.execute_unprepared(create_foreign_key_sql(key, m.get_database_backend()));
+}
+
+export async function SchemaManager::drop_foreign_key(m: SchemaManager, key: ForeignKeyDrop) -> null {
+    await m.tx.execute_unprepared(drop_foreign_key_sql(key, m.get_database_backend()));
 }
 
 export async function SchemaManager::create_index(m: SchemaManager, index: IndexCreate) -> null {
-    await m.tx.execute_unprepared(create_index_sql(index));
+    let is_there = index.can_exist && await m.has_index(index.table, index.name);
+    if (!is_there) await m.tx.execute_unprepared(create_index_sql(index, m.get_database_backend()));
 }
 
 export async function SchemaManager::drop_index(m: SchemaManager, index: IndexDrop) -> null {
-    await m.tx.execute_unprepared(drop_index_sql(index));
+    let backend = m.get_database_backend();
+    let is_missing = match backend {
+        MySql => index.can_miss && !await m.has_index(index_table(index), index.name)
+        _ => false
+    };
+    if (!is_missing) await m.tx.execute_unprepared(drop_index_sql(index, backend));
+}
+
+# --- What there is ---
+
+function finds(m: SchemaManager, sql: string, names: list<string>) -> bool {
+    return len(fetch(m.tx, sql, names.map(fn(name: string) -> Value => Value::Text(name)))) > 0;
 }
 
 export async function SchemaManager::has_table<T>(m: SchemaManager, table: T) -> bool {
-    let sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE";
+    let sql = match m.get_database_backend() {
+        Sqlite => "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE"
+        Postgres => "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?"
+        MySql => "SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?"
+    };
 
-    return len(fetch(m.tx, sql, [Value::Text(identifier(table))])) > 0;
+    return finds(m, sql, [identifier(table)]);
 }
 
 export async function SchemaManager::has_column<T, C>(m: SchemaManager, table: T, column: C) -> bool {
-    let sql = "SELECT 1 FROM pragma_table_info(?) WHERE name = ? COLLATE NOCASE";
+    let sql = match m.get_database_backend() {
+        Sqlite => "SELECT 1 FROM pragma_table_info(?) WHERE name = ? COLLATE NOCASE"
+        Postgres => "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?"
+        MySql => "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?"
+    };
 
-    return len(fetch(m.tx, sql, [Value::Text(identifier(table)), Value::Text(identifier(column))])) > 0;
+    return finds(m, sql, [identifier(table), identifier(column)]);
 }
 
-# For queries with entities, or for SQL of your own.
-export function SchemaManager::get_connection(m: SchemaManager) -> Transaction {
-    return m.tx;
+export async function SchemaManager::has_index<T>(m: SchemaManager, table: T, name: string) -> bool {
+    let sql = match m.get_database_backend() {
+        Sqlite => "SELECT 1 FROM pragma_index_list(?) WHERE name = ? COLLATE NOCASE"
+        Postgres => "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ? AND indexname = ?"
+        MySql => "SELECT 1 FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?"
+    };
+
+    return finds(m, sql, [identifier(table), name]);
 }
