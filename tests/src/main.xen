@@ -1,0 +1,288 @@
+grab { Database, ConnectOptions, Transaction, Condition, not } from "xorm";
+grab { Address, Category, Message, Post, PostTag, Product, Seat, Tag, User, memory, with_tables } from "entities";
+grab { Decimal } from "std::decimal";
+grab { Uuid } from "std::uuid";
+grab { DateTime, sleep_millis } from "std::time";
+grab { join, starts_with } from "std::text";
+grab { remove as delete_file } from "std::fs";
+
+function check(name: string, found: string, expected: string) -> null {
+    if (found != expected) panic("{name}\n  found:    {found}\n  expected: {expected}");
+}
+
+async function fails(name: string, work: fn() -> Task<null>, message: string) -> null {
+    let mut found = "no error";
+    try {
+        await work();
+    } catch (error) {
+        found = error.message;
+    }
+    check(name, found, message);
+}
+
+function emails(users: list<User>) -> string {
+    return join(users.map(fn(user: User) -> string => user.email), " ");
+}
+
+async function people(db: Database) -> list<User> {
+    return await User::insert_many([
+        User { email: "ama@shop.com", age: 30, nickname: Some("Ama") },
+        User { email: "kofi@shop.com", age: 17 },
+        User { email: "esi@home.com", age: 45, nickname: Some("100%_e") }
+    ], db);
+}
+
+async function saving() -> null {
+    let db = await memory();
+    let ama = await User { email: "ama@shop.com", age: 30 }.insert(db);
+    check("the database picks the key", serialize(ama), "{{\"id\":1,\"email\":\"ama@shop.com\",\"age\":30}}");
+
+    let given = await User { id: 40, email: "it's \"me\"; DROP TABLE users", age: 1 }.insert(db);
+    check("a key of its own", "{given.id} {given.email}", "40 it's \"me\"; DROP TABLE users");
+
+    let older = await ama.update().set(User::age, 31).set(User::nickname, Some("Ama")).exec(db);
+    check("update gives the new row", "{older.age} {serialize(older.nickname)}", "31 \"Ama\"");
+    check("the old value stays as it was", "{ama.age}", "30");
+
+    await ama.delete(db);
+    check("delete", "{await User::find().count(db)}", "1");
+    await fails("updating a row that is gone", async fn() -> null { await ama.update().set(User::age, 5).exec(db); }, "this `User` isn't in the database any more");
+    await fails("updating nothing", async fn() -> null { await given.update().exec(db); }, "this update changes nothing: say what with `set`");
+    await fails("a value twice", async fn() -> null { await User { email: given.email, age: 2 }.insert(db); }, "UNIQUE constraint failed: users.email");
+    await fails("a key that isn't there", async fn() -> null { await Post { user_id: 99, title: "x" }.insert(db); }, "FOREIGN KEY constraint failed");
+
+    let none = await User::insert_many([], db);
+    check("no rows", "{len(none)}", "0");
+    await fails("all or none", async fn() -> null {
+        await User::insert_many([User { email: "new", age: 1 }, User { email: given.email, age: 2 }], db);
+    }, "UNIQUE constraint failed: users.email");
+    check("nothing was saved", "{await User::find().count(db)}", "1");
+}
+
+async function finding() -> null {
+    let db = await memory();
+    await people(db);
+
+    let one = await User::find_by_id(2).one(db);
+    check("by id", match one { Some(user) => user.email None => "none" }, "kofi@shop.com");
+    let missing = await User::find_by_id(9).one(db);
+    check("not there", match missing { Some(user) => user.email None => "none" }, "none");
+
+    let adults = User::find().filter(User::age.gt(18));
+    check("gt", emails(await adults.order_by_asc(User::email).all(db)), "ama@shop.com esi@home.com");
+    check("desc", emails(await adults.order_by_desc(User::age).all(db)), "esi@home.com ama@shop.com");
+    check("a query can be used again", "{await adults.count(db)}", "2");
+    check("limit", emails(await User::find().order_by_asc(User::age).limit(1).offset(1).all(db)), "ama@shop.com");
+    check("offset alone", "{await User::find().offset(1).count(db)}", "2");
+
+    let cases = [
+        ("eq", User::age.eq(30), "ama@shop.com"),
+        ("ne", User::age.ne(30), "kofi@shop.com esi@home.com"),
+        ("gte", User::age.gte(30), "ama@shop.com esi@home.com"),
+        ("lt", User::age.lt(30), "kofi@shop.com"),
+        ("lte", User::age.lte(30), "ama@shop.com kofi@shop.com"),
+        ("between", User::age.between(17, 30), "ama@shop.com kofi@shop.com"),
+        ("in", User::age.is_in([17, 45]), "kofi@shop.com esi@home.com"),
+        ("in nothing", User::age.is_in([]), ""),
+        ("not in", User::age.is_not_in([17, 45]), "ama@shop.com"),
+        ("null", User::nickname.is_null(), "kofi@shop.com"),
+        ("not null", User::nickname.is_not_null(), "ama@shop.com esi@home.com"),
+        ("equal to none", User::nickname.eq(None), "kofi@shop.com"),
+        ("not equal counts none", User::nickname.ne(Some("Ama")), "kofi@shop.com esi@home.com"),
+        ("contains", User::email.contains("shop"), "ama@shop.com kofi@shop.com"),
+        ("contains a sign", User::nickname.contains("0%_"), "esi@home.com"),
+        ("contains no sign", User::email.contains("a%"), ""),
+        ("starts with", User::email.starts_with("ama"), "ama@shop.com"),
+        ("ends with", User::email.ends_with("home.com"), "esi@home.com"),
+        ("like", User::email.like("%i@%"), "kofi@shop.com esi@home.com"),
+        ("or", User::age.lt(18).or(User::age.gt(40)), "kofi@shop.com esi@home.com"),
+        ("and", User::age.gt(18).and(User::email.contains("shop")), "ama@shop.com"),
+        ("not", not(User::age.eq(30).or(User::age.eq(17))), "esi@home.com")
+    ];
+    for (item in cases) check(item[0], emails(await User::find().filter(item[1]).order_by_asc(User::id).all(db)), item[2]);
+
+    let pages = User::find().order_by_asc(User::id).paginate(db, 2);
+    let last = await pages.fetch_page(1);
+    check("pages", "{await pages.num_items()} {await pages.num_pages()} {emails(last)}", "3 2 esi@home.com");
+}
+
+async function changing_many() -> null {
+    let db = await memory();
+    await people(db);
+
+    let changed = await User::update_many().set(User::age, 18).filter(User::age.lt(40)).exec(db);
+    let deleted = await User::delete_many().filter(User::age.eq(18)).exec(db);
+    let by_id = await User::delete_by_id(3).exec(db);
+    check("many", "{changed} {deleted} {by_id} {await User::find().count(db)}", "2 2 1 0");
+}
+
+async function values() -> null {
+    let db = await memory();
+    let made = Decimal::of("0.0000001");
+    let moment = match DateTime::from_text("2026-12-28T14:30:00Z") { Some(date) => date None => DateTime::now() };
+    let product = Product {
+        id: Uuid::new(),
+        price: Decimal::of("12.50"),
+        weight: 2.0,
+        active: true,
+        made: moment,
+        sizes: [1, 2],
+        address: Address { city: "[Accra]" },
+        stock: 9223372036854775807
+    };
+    check("comes back the same", "{serialize(await product.insert(db)) == serialize(product)}", "true");
+
+    let later = moment.add_seconds(1);
+    let near = DateTime { micros: moment.micros + 250000i64 };
+    await Product { id: Uuid::new(), price: made, weight: 0.1, active: false, made: near, sold: Some(later), address: Address { city: "Kumasi", street: Some("High") }, stock: -1 }.insert(db);
+    await Product { id: Uuid::new(), price: Decimal::of("100"), weight: 1000000000000000000000.0, active: false, made: later, address: Address { city: "Tema" }, stock: 0 }.insert(db);
+
+    let by_price = await Product::find().order_by_asc(Product::price).all(db);
+    check("decimals are sorted as numbers", join(by_price.map(fn(item: Product) -> string => "{item.price}"), " "), "0.0000001 12.5 100");
+    let cheap = await Product::find().filter(Product::price.lt(Decimal::of("100"))).count(db);
+    check("and compared as numbers", "{cheap}", "2");
+    let by_date = await Product::find().order_by_asc(Product::made).all(db);
+    check("dates are sorted in time", join(by_date.map(fn(item: Product) -> string => item.address.city), " "), "[Accra] Kumasi Tema");
+    check("dates are compared", "{await Product::find().filter(Product::made.gt(moment)).count(db)}", "2");
+    check("bools", "{await Product::find().filter(Product::active.eq(true)).count(db)}", "1");
+    check("the uuid", "{await Product::find_by_id(product.id).count(db)}", "1");
+
+    await fails("too many digits", async fn() -> null {
+        await product.update().set(Product::price, Decimal::of("1234567890.1234567")).exec(db);
+    }, "SQLite keeps 15 digits of a decimal, and 1234567890.1234567 has more");
+    await db.execute_unprepared("UPDATE products SET stock = 'many'");
+    await fails("a value that doesn't fit", async fn() -> null { await Product::find().all(db); }, "[0].stock: expected a whole number, found a string");
+}
+
+async function relations() -> null {
+    let db = await memory();
+    let users = await people(db);
+    let ama = users[0];
+    let first = await Post { user_id: ama.id, title: "one", status: Published }.insert(db);
+    await Post { user_id: ama.id, title: "two" }.insert(db);
+    await Post { user_id: users[2].id, title: "three" }.insert(db);
+
+    let posts = await ama.find_related<Post>().order_by_desc(Post::id).all(db);
+    check("the posts of a user", join(posts.map(fn(post: Post) -> string => post.title), " "), "two one");
+    let author = await first.find_related<User>().one(db);
+    check("the user of a post", match author { Some(user) => user.email None => "none" }, "ama@shop.com");
+    check("an enum", "{await Post::find().filter(Post::status.eq(Published)).count(db)}", "1");
+
+    let pairs = await User::find().order_by_asc(User::id).find_with_related<Post>().all(db);
+    check("users with posts", join(pairs.map(fn(pair: tuple<User, list<Post>>) -> string => "{pair[0].id}:{len(pair[1])}"), " "), "1:2 2:0 3:1");
+    let both = await Post::find().order_by_asc(Post::id).find_also_related<User>().all(db);
+    check("posts with their user", join(both.map(fn(pair: tuple<Post, Option<User>>) -> string => match pair[1] { Some(user) => user.email None => "none" }), " "), "ama@shop.com ama@shop.com esi@home.com");
+
+    for (name in ["red", "blue", "green"]) await Tag { name: name }.insert(db);
+    await PostTag { post_id: 1, tag: "red", post: first.id }.insert(db);
+    await PostTag { post_id: 2, tag: "blue", post: first.id }.insert(db);
+    let tags = await first.find_related_via<Tag, PostTag>().order_by_asc(Tag::name).all(db);
+    check("through a table between", serialize(tags), "[{{\"name\":\"blue\"}},{{\"name\":\"red\"}}]");
+
+    let root = await Category { name: "root" }.insert(db);
+    await Category { name: "leaf", parent: Some(root.id) }.insert(db);
+    let children = await root.find_related<Category>().all(db);
+    check("a table with itself", serialize(children), "[{{\"id\":2,\"name\":\"leaf\",\"parent\":1}}]");
+
+    await fails("two ways", async fn() -> null { await ama.find_related<Message>().all(db); }, "`Message` belongs to `User` in several ways, `sender` and `reader`: use `filter` with the one you mean");
+    await fails("no way", async fn() -> null { await ama.find_related<Tag>().all(db); }, "`User` and `Tag` aren't connected: one needs a field that is a `BelongsTo` of the other");
+}
+
+async function keys_of_two() -> null {
+    let db = await memory();
+    let seat = await Seat { row: "A", number: 0 }.insert(db);
+    await Seat { row: "A", number: 1 }.insert(db);
+    let taken = await seat.update().set(Seat::taken, true).exec(db);
+    check("only that row", "{taken.taken} {await Seat::find().filter(Seat::taken.eq(true)).count(db)}", "true 1");
+
+    await seat.delete(db);
+    check("one is left", "{await Seat::find().count(db)}", "1");
+}
+
+async function transactions() -> null {
+    let db = await memory();
+    let tx = await db.begin();
+    await User { email: "a", age: 1 }.insert(tx);
+    check("seen inside", "{await User::find().count(tx)}", "1");
+    await tx.rollback();
+    check("rolled back", "{await User::find().count(db)}", "0");
+    await fails("used after the end", async fn() -> null { await User::find().all(tx); }, "the transaction is over");
+
+    let id = await db.transaction(async fn(tx: Transaction) -> i64 {
+        let user = await User { email: "b", age: 1 }.insert(tx);
+        await Post { user_id: user.id, title: "x" }.insert(tx);
+
+        return user.id;
+    });
+    check("committed", "{id} {await Post::find().count(db)}", "1 1");
+    await fails("an error inside", async fn() -> null {
+        await db.transaction(async fn(tx: Transaction) -> null {
+            await User { email: "c", age: 1 }.insert(tx);
+            panic("no");
+        });
+    }, "no");
+    check("undone", "{await User::find().count(db)}", "1");
+}
+
+async function add(db: Database, number: i32) -> null {
+    let email = "{number}";
+    await db.transaction(async fn(tx: Transaction) -> null {
+        let user = await User { email: email, age: number }.insert(tx);
+        await user.update().set(User::age, number + 1).exec(tx);
+    });
+}
+
+async function pool() -> null {
+    let path = "target/pool.db";
+    for (end in ["", "-wal", "-shm"]) delete_file(path + end);
+    let db = await with_tables(await Database::connect_with(ConnectOptions {
+        url: "sqlite://{path}",
+        max_connections: 4,
+        acquire_timeout_ms: 300
+    }));
+
+    let mut tasks: list<Task<null>> = [];
+    for (number in range(0, 60)) tasks = tasks.append(add(db, number));
+    for (task in tasks) await task;
+    check("many at once", "{await User::find().count(db)} {await User::find().filter(User::age.eq(60)).count(db)}", "60 1");
+
+    let tx = await db.begin();
+    await User { email: "hidden", age: 1 }.insert(tx);
+    check("others don't see it", "{await User::find().count(db)}", "60");
+    await tx.commit();
+    check("until it is done", "{await User::find().count(db)}", "61");
+
+    await db.close();
+    await fails("closed", async fn() -> null { await User::find().all(db); }, "the database is closed");
+    let again = await Database::connect("sqlite:{path}");
+    check("it is all in the file", "{await User::find().count(again)}", "61");
+    await again.close();
+}
+
+async function connecting() -> null {
+    await fails("another database", async fn() -> null { await Database::connect("mysql://x"); }, "`mysql://x` isn't an address that xorm knows: use `sqlite://shop.db`");
+    await fails("no file", async fn() -> null { await Database::connect("sqlite://"); }, "`sqlite://` has no file: use `sqlite://shop.db`");
+    await fails("no folder", async fn() -> null { await Database::connect("sqlite://none/x.db"); }, "can't open `none/x.db`: unable to open database file");
+
+    let db = await Database::connect_with(ConnectOptions { url: "sqlite::memory:", acquire_timeout_ms: 20 });
+    let tx = await db.begin();
+    await fails("all in use", async fn() -> null { await User::find().all(db); }, "all 1 connections are still in use after 20 ms: is there a transaction without `commit`?");
+    await fails("no such table", async fn() -> null { await User::find().all(tx); }, "no such table: users");
+    await tx.execute_unprepared("CREATE TABLE users (id INTEGER PRIMARY KEY)");
+    await fails("a column that isn't there", async fn() -> null { await User::find().all(tx); }, "no such column: users.email");
+}
+
+async function main() -> i32 {
+    await saving();
+    await finding();
+    await changing_many();
+    await values();
+    await relations();
+    await keys_of_two();
+    await transactions();
+    await pool();
+    await connecting();
+
+    echo("all tests passed");
+    return 0;
+}

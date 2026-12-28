@@ -1,0 +1,100 @@
+grab { Table, PrimaryKey, Unique, BelongsTo, Database } from "xorm";
+grab { Decimal } from "std::decimal";
+grab { Uuid } from "std::uuid";
+grab { DateTime } from "std::time";
+
+export enum Status {
+    Draft,
+    Published
+}
+
+export struct Address {
+    city: string,
+    street: Option<string> = None
+}
+
+export struct User {
+    table: Table = "users",
+    id: PrimaryKey<i64> = 0,
+    email: Unique<string>,
+    age: i32,
+    nickname: Option<string> = None
+}
+
+export struct Post {
+    table: Table = "posts",
+    id: PrimaryKey<i64> = 0,
+    user_id: BelongsTo<User>,
+    editor: Option<string> = None,
+    title: string,
+    status: Status = Draft
+}
+
+export struct Tag {
+    table: Table = "tags",
+    name: PrimaryKey<string>
+}
+
+export struct PostTag {
+    table: Table = "post_tags",
+    post_id: PrimaryKey<i64>,
+    tag: BelongsTo<Tag>,
+    post: BelongsTo<Post>
+}
+
+# Every kind of value.
+export struct Product {
+    table: Table = "products",
+    id: PrimaryKey<Uuid>,
+    price: Decimal,
+    weight: float,
+    active: bool,
+    made: DateTime,
+    sold: Option<DateTime> = None,
+    sizes: list<i32> = [],
+    address: Address,
+    stock: i64
+}
+
+export struct Category {
+    table: Table = "categories",
+    id: PrimaryKey<i64> = 0,
+    name: string,
+    parent: Option<BelongsTo<Category>> = None
+}
+
+export struct Message {
+    table: Table = "messages",
+    id: PrimaryKey<i64> = 0,
+    sender: BelongsTo<User>,
+    reader: BelongsTo<User>
+}
+
+# A key that is made of two fields.
+export struct Seat {
+    table: Table = "seats",
+    row: PrimaryKey<string>,
+    number: PrimaryKey<i32>,
+    taken: bool = false
+}
+
+const TABLES: string = "
+    CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, age INTEGER NOT NULL, nickname TEXT);
+    CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE, editor TEXT, title TEXT NOT NULL, status TEXT NOT NULL);
+    CREATE TABLE tags (name TEXT PRIMARY KEY);
+    CREATE TABLE post_tags (post_id INTEGER PRIMARY KEY, tag TEXT NOT NULL REFERENCES tags (name), post INTEGER NOT NULL REFERENCES posts (id));
+    CREATE TABLE products (id TEXT PRIMARY KEY, price DECIMAL NOT NULL, weight REAL NOT NULL, active BOOLEAN NOT NULL, made TEXT NOT NULL, sold TEXT, sizes TEXT NOT NULL, address TEXT NOT NULL, stock INTEGER NOT NULL);
+    CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL, parent INTEGER REFERENCES categories (id));
+    CREATE TABLE messages (id INTEGER PRIMARY KEY, sender INTEGER NOT NULL, reader INTEGER NOT NULL);
+    CREATE TABLE seats (row TEXT NOT NULL, number INTEGER NOT NULL, taken BOOLEAN NOT NULL, PRIMARY KEY (row, number));
+";
+
+export async function with_tables(db: Database) -> Database {
+    await db.execute_unprepared(TABLES);
+
+    return db;
+}
+
+export async function memory() -> Database {
+    return await with_tables(await Database::connect("sqlite::memory:"));
+}
