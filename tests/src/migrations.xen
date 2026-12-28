@@ -70,7 +70,7 @@ async function up_stock(m: SchemaManager) -> null {
 }
 
 async function down_stock(m: SchemaManager) -> null {
-    await m.drop_index(Index::drop().name("idx_products_name"));
+    await m.drop_index(Index::drop().name("idx_products_name").table(Products::Table));
     await m.alter_table(Table::alter().table(Products::Table).drop_column(Products::InStock));
 }
 

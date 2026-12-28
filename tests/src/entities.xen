@@ -1,4 +1,7 @@
 grab { Table, PrimaryKey, Unique, BelongsTo, Database } from "xorm";
+grab { ColumnDef, ForeignKey, ForeignKeyAction, Index, Migration, Migrator, SchemaManager, Table as NewTable } from "xorm/migration";
+grab { get } from "std::env";
+grab { starts_with } from "std::text";
 grab { Decimal } from "std::decimal";
 grab { Uuid } from "std::uuid";
 grab { DateTime } from "std::time";
@@ -78,23 +81,98 @@ export struct Seat {
     taken: bool = false
 }
 
-const TABLES: string = "
-    CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, age INTEGER NOT NULL, nickname TEXT);
-    CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE, editor TEXT, title TEXT NOT NULL, status TEXT NOT NULL);
-    CREATE TABLE tags (name TEXT PRIMARY KEY);
-    CREATE TABLE post_tags (post_id INTEGER PRIMARY KEY, tag TEXT NOT NULL REFERENCES tags (name), post INTEGER NOT NULL REFERENCES posts (id));
-    CREATE TABLE products (id TEXT PRIMARY KEY, price DECIMAL NOT NULL, weight REAL NOT NULL, active BOOLEAN NOT NULL, made TEXT NOT NULL, sold TEXT, sizes TEXT NOT NULL, address TEXT NOT NULL, stock INTEGER NOT NULL);
-    CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL, parent INTEGER REFERENCES categories (id));
-    CREATE TABLE messages (id INTEGER PRIMARY KEY, sender INTEGER NOT NULL, reader INTEGER NOT NULL);
-    CREATE TABLE seats (row TEXT NOT NULL, number INTEGER NOT NULL, taken BOOLEAN NOT NULL, PRIMARY KEY (row, number));
-";
+async function up(m: SchemaManager) -> null {
+    let id = ColumnDef::new("id").big_integer().auto_increment().primary_key();
+    await m.create_table(
+        NewTable::create()
+            .table("users")
+            .col(id)
+            .col(ColumnDef::new("email").string().not_null().unique_key())
+            .col(ColumnDef::new("age").integer().not_null())
+            .col(ColumnDef::new("nickname").string())
+    );
+    await m.create_table(
+        NewTable::create()
+            .table("posts")
+            .col(id)
+            .col(ColumnDef::new("user_id").big_integer().not_null())
+            .col(ColumnDef::new("editor").string())
+            .col(ColumnDef::new("title").string().not_null())
+            .col(ColumnDef::new("status").string().not_null())
+            .foreign_key(ForeignKey::create().from("posts", "user_id").to("users", "id").on_delete(ForeignKeyAction::Cascade))
+    );
+    await m.create_table(NewTable::create().table("tags").col(ColumnDef::new("name").string().primary_key()));
+    await m.create_table(
+        NewTable::create()
+            .table("post_tags")
+            .col(ColumnDef::new("post_id").big_integer().primary_key())
+            .col(ColumnDef::new("tag").string().not_null())
+            .col(ColumnDef::new("post").big_integer().not_null())
+            .foreign_key(ForeignKey::create().from("post_tags", "tag").to("tags", "name"))
+            .foreign_key(ForeignKey::create().from("post_tags", "post").to("posts", "id"))
+    );
+    await m.create_table(
+        NewTable::create()
+            .table("products")
+            .col(ColumnDef::new("id").uuid().primary_key())
+            .col(ColumnDef::new("price").decimal().not_null())
+            .col(ColumnDef::new("weight").double().not_null())
+            .col(ColumnDef::new("active").boolean().not_null())
+            .col(ColumnDef::new("made").timestamp_with_time_zone().not_null())
+            .col(ColumnDef::new("sold").date_time())
+            .col(ColumnDef::new("sizes").json().not_null())
+            .col(ColumnDef::new("address").json_binary().not_null())
+            .col(ColumnDef::new("stock").big_integer().not_null())
+    );
+    await m.create_table(
+        NewTable::create()
+            .table("categories")
+            .col(id)
+            .col(ColumnDef::new("name").string().not_null())
+            .col(ColumnDef::new("parent").big_integer())
+            .foreign_key(ForeignKey::create().from("categories", "parent").to("categories", "id"))
+    );
+    await m.create_table(
+        NewTable::create()
+            .table("messages")
+            .col(id)
+            .col(ColumnDef::new("sender").big_integer().not_null())
+            .col(ColumnDef::new("reader").big_integer().not_null())
+    );
+    await m.create_table(
+        NewTable::create()
+            .table("seats")
+            .col(ColumnDef::new("row").string().not_null())
+            .col(ColumnDef::new("number").integer().not_null())
+            .col(ColumnDef::new("taken").boolean().not_null())
+            .primary_key(Index::create().col("row").col("number"))
+    );
+}
+
+async function down(m: SchemaManager) -> null {
+    panic("the tests start again with an empty database");
+}
+
+# The database to test with. Everything in it is dropped.
+export function test_url() -> string {
+    let found = get("XORM_TEST_URL");
+
+    return found[1] ? found[0] : "sqlite::memory:";
+}
+
+# The one of the three that is for this database.
+export function by<T>(sqlite: T, postgres: T, mysql: T) -> T {
+    if (starts_with(test_url(), "sqlite")) return sqlite;
+
+    return starts_with(test_url(), "postgres") ? postgres : mysql;
+}
 
 export async function with_tables(db: Database) -> Database {
-    await db.execute_unprepared(TABLES);
+    await Migrator::fresh(db, [Migration { name: "tables", up: up, down: down }]);
 
     return db;
 }
 
-export async function memory() -> Database {
-    return await with_tables(await Database::connect("sqlite::memory:"));
+export async function empty() -> Database {
+    return await with_tables(await Database::connect(test_url()));
 }

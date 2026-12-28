@@ -1,0 +1,13 @@
+export function check(name: string, found: string, expected: string) -> null {
+    if (found != expected) panic("{name}\n  found:    {found}\n  expected: {expected}");
+}
+
+export async function fails(name: string, work: fn() -> Task<null>, message: string) -> null {
+    let mut found = "no error";
+    try {
+        await work();
+    } catch (error) {
+        found = error.message;
+    }
+    check(name, found, message);
+}

@@ -1,26 +1,14 @@
-grab { Database, ConnectOptions, Transaction, Condition, Table, PrimaryKey, BelongsTo, not } from "xorm";
-grab { Address, Category, Message, Post, PostTag, Product, Seat, Tag, User, memory, with_tables } from "entities";
+grab { Database, ConnectOptions, Transaction, Condition, OnConflict, Order, Table, PrimaryKey, BelongsTo, Value, find_by_sql, not } from "xorm";
+grab { Address, Category, Message, Post, PostTag, Product, Seat, Status, Tag, User, by, empty, test_url, with_tables } from "entities";
 grab { Migration, MigrationStatus, Migrator, SchemaManager } from "xorm/migration";
 grab { migrations, broken } from "migrations";
+grab { check, fails } from "checks";
+grab { on_a_server } from "servers";
 grab { Decimal } from "std::decimal";
 grab { Uuid } from "std::uuid";
 grab { DateTime, sleep_millis } from "std::time";
-grab { join, starts_with } from "std::text";
+grab { join, slice, split, starts_with } from "std::text";
 grab { remove as delete_file } from "std::fs";
-
-function check(name: string, found: string, expected: string) -> null {
-    if (found != expected) panic("{name}\n  found:    {found}\n  expected: {expected}");
-}
-
-async function fails(name: string, work: fn() -> Task<null>, message: string) -> null {
-    let mut found = "no error";
-    try {
-        await work();
-    } catch (error) {
-        found = error.message;
-    }
-    check(name, found, message);
-}
 
 function emails(users: list<User>) -> string {
     return join(users.map(fn(user: User) -> string => user.email), " ");
@@ -34,8 +22,23 @@ async function people(db: Database) -> list<User> {
     ], db);
 }
 
+function same_email(email: string) -> string {
+    return by(
+        "UNIQUE constraint failed: users.email",
+        "duplicate key value violates unique constraint \"users_email_key\"",
+        "Duplicate entry '{email}' for key 'users.email'"
+    );
+}
+
+# The end of the address, without options.
+function database_name() -> string {
+    let parts = split(split(test_url(), "?")[0], "/");
+
+    return parts[len(parts) - 1];
+}
+
 async function saving() -> null {
-    let db = await memory();
+    let db = await empty();
     let ama = await User { email: "ama@shop.com", age: 30 }.insert(db);
     check("the database picks the key", serialize(ama), "{{\"id\":1,\"email\":\"ama@shop.com\",\"age\":30}}");
 
@@ -50,19 +53,23 @@ async function saving() -> null {
     check("delete", "{await User::find().count(db)}", "1");
     await fails("updating a row that is gone", async fn() -> null { await ama.update().set(User::age, 5).exec(db); }, "this `User` isn't in the database any more");
     await fails("updating nothing", async fn() -> null { await given.update().exec(db); }, "this update changes nothing: say what with `set`");
-    await fails("a value twice", async fn() -> null { await User { email: given.email, age: 2 }.insert(db); }, "UNIQUE constraint failed: users.email");
-    await fails("a key that isn't there", async fn() -> null { await Post { user_id: 99, title: "x" }.insert(db); }, "FOREIGN KEY constraint failed");
+    await fails("a value twice", async fn() -> null { await User { email: given.email, age: 2 }.insert(db); }, same_email(given.email));
+    await fails("a key that isn't there", async fn() -> null { await Post { user_id: 99, title: "x" }.insert(db); }, by(
+        "FOREIGN KEY constraint failed",
+        "insert or update on table \"posts\" violates foreign key constraint \"posts_user_id_fkey\"",
+        "Cannot add or update a child row: a foreign key constraint fails (\"{database_name()}\".\"posts\", CONSTRAINT \"posts_ibfk_1\" FOREIGN KEY (\"user_id\") REFERENCES \"users\" (\"id\") ON DELETE CASCADE)"
+    ));
 
     let none = await User::insert_many([], db);
     check("no rows", "{len(none)}", "0");
     await fails("all or none", async fn() -> null {
         await User::insert_many([User { email: "new", age: 1 }, User { email: given.email, age: 2 }], db);
-    }, "UNIQUE constraint failed: users.email");
+    }, same_email(given.email));
     check("nothing was saved", "{await User::find().count(db)}", "1");
 }
 
 async function finding() -> null {
-    let db = await memory();
+    let db = await empty();
     await people(db);
 
     let one = await User::find_by_id(2).one(db);
@@ -109,7 +116,7 @@ async function finding() -> null {
 }
 
 async function changing_many() -> null {
-    let db = await memory();
+    let db = await empty();
     await people(db);
 
     let changed = await User::update_many().set(User::age, 18).filter(User::age.lt(40)).exec(db);
@@ -119,7 +126,7 @@ async function changing_many() -> null {
 }
 
 async function values() -> null {
-    let db = await memory();
+    let db = await empty();
     let made = Decimal::of("0.0000001");
     let moment = match DateTime::from_text("2026-12-28T14:30:00Z") { Some(date) => date None => DateTime::now() };
     let product = Product {
@@ -149,15 +156,19 @@ async function values() -> null {
     check("bools", "{await Product::find().filter(Product::active.eq(true)).count(db)}", "1");
     check("the uuid", "{await Product::find_by_id(product.id).count(db)}", "1");
 
-    await fails("too many digits", async fn() -> null {
-        await product.update().set(Product::price, Decimal::of("1234567890.1234567")).exec(db);
-    }, "SQLite keeps 15 digits of a decimal, and 1234567890.1234567 has more");
-    await db.execute_unprepared("UPDATE products SET stock = 'many'");
-    await fails("a value that doesn't fit", async fn() -> null { await Product::find().all(db); }, "[0].stock: expected a whole number, found a string");
+    let long = Decimal::of("1234567890.1234567");
+    if (by(true, false, false)) {
+        await fails("too many digits", async fn() -> null { await product.update().set(Product::price, long).exec(db); }, "SQLite keeps 15 digits of a decimal, and 1234567890.1234567 has more");
+        await db.execute_unprepared("UPDATE products SET stock = 'many'");
+        await fails("a value that doesn't fit", async fn() -> null { await Product::find().all(db); }, "[0].stock: expected a whole number, found a string");
+    } else {
+        let exact = await product.update().set(Product::price, long).exec(db);
+        check("all digits stay", "{exact.price} {await Product::find().filter(Product::price.eq(long)).count(db)}", "1234567890.1234567 1");
+    }
 }
 
 async function relations() -> null {
-    let db = await memory();
+    let db = await empty();
     let users = await people(db);
     let ama = users[0];
     let first = await Post { user_id: ama.id, title: "one", status: Published }.insert(db);
@@ -191,7 +202,7 @@ async function relations() -> null {
 }
 
 async function keys_of_two() -> null {
-    let db = await memory();
+    let db = await empty();
     let seat = await Seat { row: "A", number: 0 }.insert(db);
     await Seat { row: "A", number: 1 }.insert(db);
     let taken = await seat.update().set(Seat::taken, true).exec(db);
@@ -202,7 +213,7 @@ async function keys_of_two() -> null {
 }
 
 async function transactions() -> null {
-    let db = await memory();
+    let db = await empty();
     let tx = await db.begin();
     await User { email: "a", age: 1 }.insert(tx);
     check("seen inside", "{await User::find().count(tx)}", "1");
@@ -216,7 +227,7 @@ async function transactions() -> null {
 
         return user.id;
     });
-    check("committed", "{id} {await Post::find().count(db)}", "1 1");
+    check("committed", "{id > 0i64} {await Post::find().count(db)}", "true 1");
     await fails("an error inside", async fn() -> null {
         await db.transaction(async fn(tx: Transaction) -> null {
             await User { email: "c", age: 1 }.insert(tx);
@@ -237,10 +248,12 @@ async function add(db: Database, number: i32) -> null {
 async function pool() -> null {
     let path = "target/pool.db";
     for (end in ["", "-wal", "-shm"]) delete_file(path + end);
+    # A database in memory has only one connection.
+    let url = by("sqlite://{path}", test_url(), test_url());
     let db = await with_tables(await Database::connect_with(ConnectOptions {
-        url: "sqlite://{path}",
+        url: url,
         max_connections: 4,
-        acquire_timeout_ms: 300
+        acquire_timeout_ms: 2000
     }));
 
     let mut tasks: list<Task<null>> = [];
@@ -256,13 +269,186 @@ async function pool() -> null {
 
     await db.close();
     await fails("closed", async fn() -> null { await User::find().all(db); }, "the database is closed");
-    let again = await Database::connect("sqlite:{path}");
-    check("it is all in the file", "{await User::find().count(again)}", "61");
+    let again = await Database::connect(url);
+    check("it is all there", "{await User::find().count(again)}", "61");
     await again.close();
 }
 
+# --- Upserts, sums and SQL of your own ---
+
+async function upserts() -> null {
+    let db = await empty();
+    let ama = (await people(db))[0];
+    let on_email = OnConflict::column(User::email);
+
+    let older = await User { email: ama.email, age: 31, nickname: Some("A") }.upsert(on_email.update_column(User::age), db);
+    check("only this column changes", serialize(older), serialize(User { id: ama.id, email: ama.email, age: 31, nickname: ama.nickname }));
+    let changed = await User { email: ama.email, age: 32 }.upsert(on_email.update_all(), db);
+    check("all of them change", serialize(changed), serialize(User { id: ama.id, email: ama.email, age: 32 }));
+    let same = await User { email: ama.email, age: 99 }.upsert(on_email.do_nothing(), db);
+    check("nothing changes", serialize(same), serialize(changed));
+    let fresh = await User { email: "new@shop.com", age: 5 }.upsert(on_email.do_nothing(), db);
+    check("a new one is saved", "{fresh.email} {fresh.age} {fresh.id > 3i64}", "new@shop.com 5 true");
+
+    let both = await User::upsert_many([User { email: ama.email, age: 50 }, User { email: "last@shop.com", age: 51 }], on_email.update_column(User::age), db);
+    check("many", join(both.map(fn(user: User) -> string => "{user.email}:{user.age}"), " "), "ama@shop.com:50 last@shop.com:51");
+    check("how many there are", "{await User::find().count(db)}", "5");
+
+    let seat = Seat { row: "A", number: 1, taken: true };
+    let on_seat = OnConflict::column(Seat::row).and_column(Seat::number);
+    await seat.upsert(on_seat.update_all(), db);
+    await seat.upsert(on_seat.update_all(), db);
+    check("a key of two", "{await Seat::find().count(db)}", "1");
+    await fails("without a word on what to do", async fn() -> null { await ama.upsert(on_email, db); }, "say what happens to the row that is there: `update_column`, `update_all` or `do_nothing`");
+}
+
+struct Emails {
+    id: i64,
+    email: string
+}
+
+struct Wrong {
+    id: i64,
+    mail: string
+}
+
+struct Group {
+    status: Status,
+    count: i64,
+    last: Option<string>
+}
+
+struct Totals {
+    total: Option<i64>,
+    mean: Option<float>,
+    youngest: Option<i32>
+}
+
+async function some_columns() -> null {
+    let db = await empty();
+    let users = await people(db);
+
+    let names = await User::find().filter(User::age.gt(18)).order_by_asc(User::id).into_partial_model<Emails>().all(db);
+    check("some columns", serialize(names), "[{{\"id\":1,\"email\":\"ama@shop.com\"}},{{\"id\":3,\"email\":\"esi@home.com\"}}]");
+    await fails("a column that isn't there", async fn() -> null { await User::find().into_partial_model<Wrong>().all(db); }, "`User` has no `mail`, which `Wrong` asks for");
+
+    let pairs = await User::find().select_only().column(User::email).column(User::nickname).order_by_asc(User::id).into_tuple<tuple<string, Option<string>>>().all(db);
+    check("tuples", "{pairs[0][0]} {serialize(pairs[1][1])} {len(pairs)}", "ama@shop.com null 3");
+    let ages = await User::find().select_only().column(User::age).order_by_desc(User::age).limit(2).into_tuple<i32>().all(db);
+    check("single values", serialize(ages), "[45,30]");
+    await fails("too few", async fn() -> null { await User::find().select_only().column(User::age).into_tuple<tuple<i32, i32>>().all(db); }, "the query gives 1 columns, and `(i32, i32)` has 2");
+    await fails("a model without a column", async fn() -> null { await User::find().select_only().column(User::id).into_model<Emails>().all(db); }, "the query gives no column `email`, which `Emails` needs");
+
+    let totals = User::find().select_only().column_as(User::age.sum(), "total").column_as(User::age.avg(), "mean").column_as(User::age.min(), "youngest").into_model<Totals>();
+    check("sums", match await totals.one(db) { Some(row) => is_near(row) None => "none" }, "92 30.6 17");
+    let nobody = User::find().filter(User::age.gt(100)).select_only().column_as(User::age.sum(), "total").into_tuple<Option<i64>>();
+    check("the sum of nothing", serialize(await nobody.all(db)), "[null]");
+
+    for (title in ["a", "b", "c"]) await Post { user_id: users[0].id, title: title }.insert(db);
+    await Post { user_id: users[1].id, title: "z", status: Published }.insert(db);
+    let groups = Post::find().select_only()
+        .column(Post::status)
+        .column_as(Post::id.count(), "count")
+        .column_as(Post::title.max(), "last")
+        .group_by(Post::status);
+    let sorted = await groups.order_by(Post::id.count(), Order::Desc).into_model<Group>().all(db);
+    check("groups", serialize(sorted), "[{{\"status\":\"Draft\",\"count\":3,\"last\":\"c\"}},{{\"status\":\"Published\",\"count\":1,\"last\":\"z\"}}]");
+    let large = await groups.filter(Post::title.ne("a")).having(Post::id.count().gt(1)).into_model<Group>().all(db);
+    check("having", serialize(large), "[{{\"status\":\"Draft\",\"count\":2,\"last\":\"c\"}}]");
+    let authors = await Post::find().select_only().column_as(Post::user_id.count_distinct(), "found").into_tuple<i64>().one(db);
+    check("distinct", serialize(authors), "2");
+}
+
+function is_near(row: Totals) -> string {
+    let mean = match row.mean {
+        Some(mean) => slice("{mean}", 0, 4)
+        None => "none"
+    };
+
+    return "{serialize(row.total)} {mean} {serialize(row.youngest)}";
+}
+
+async function own_sql() -> null {
+    let db = await empty();
+    await people(db);
+
+    let adults = await User::find_by_sql("SELECT age, nickname, email, id FROM users WHERE age > ? AND email <> '?' ORDER BY id", [Value::of(18)]).all(db);
+    check("entities", emails(adults), "ama@shop.com esi@home.com");
+    let one = await find_by_sql<Emails>("SELECT id, email FROM users WHERE nickname = ?", [Value::of(Some("Ama"))]).one(db);
+    check("any struct", match one { Some(row) => row.email None => "none" }, "ama@shop.com");
+    await fails("a column is missing", async fn() -> null { await User::find_by_sql("SELECT id FROM users", []).all(db); }, "the query gives no column `email`, which `User` needs");
+
+    let some = await db.execute("UPDATE users SET age = ? WHERE age < ?", [Value::of(1), Value::of(40)]);
+    let none = await db.execute("UPDATE users SET age = 1 WHERE id = ?", [Value::of(77i64)]);
+    check("how many changed", "{some} {none}", "2 0");
+}
+
+# A `?` in a text, all at once, and more rows than one query can have.
+async function at_the_edges() -> null {
+    let db = await empty();
+    let odd = "?'\"\\ %_! é 🎉 \n\t{{}}";
+    let saved = await User { email: odd, age: 0, nickname: Some("") }.insert(db);
+    let same = await User::find().filter(User::email.eq(odd)).count(db);
+    let part = await User::find().filter(User::email.contains("%_! é")).count(db);
+    check("letters", "{saved.email == odd} {same} {part} {serialize(saved.nickname)}", "true 1 1 \"\"");
+
+    let many = range(0, 12000).map(fn(i: i32) -> User => User { email: "u{i}", age: i });
+    let rows = await User::insert_many(many, db);
+    let last = rows[11999];
+    check("many rows", "{len(rows)} {rows[0].email} {last.email} {last.age} {await User::find().count(db)}", "12000 u0 u11999 11999 12001");
+    await fails("all or none", async fn() -> null { await User::insert_many(many.map(fn(user: User) -> User => User { email: "w{user.email}", age: 1 }).append(many[5]), db); }, same_email("u5"));
+    check("none of them", "{await User::find().count(db)}", "12001");
+
+    let mixed = await User::insert_many([User { email: "x", age: 1 }, User { id: 500000, email: "y", age: 2 }, User { email: "z", age: 3 }], db);
+    check("new keys and known ones", "{emails(mixed)} {mixed[1].id}", "x y z 500000");
+
+    let text = join(range(0, 30000).map(fn(i: i32) -> string => "0123456789"), "");
+    let long = await Product {
+        id: Uuid::new(),
+        price: Decimal::of("0"),
+        weight: -1.5,
+        active: true,
+        made: DateTime::now(),
+        address: Address { city: text },
+        stock: 0
+    }.insert(db);
+    check("a long value", "{len(long.address.city)} {long.address.city == text} {long.weight}", "300000 true -1.5");
+}
+
+async function transactions_inside() -> null {
+    let db = await empty();
+    await db.transaction(async fn(tx: Transaction) -> null {
+        await User { email: "a", age: 1 }.insert(tx);
+        try {
+            await tx.transaction(async fn(inner: Transaction) -> null {
+                await User { email: "b", age: 1 }.insert(inner);
+                await User { email: "a", age: 1 }.insert(inner);
+            });
+        } catch (error) {
+            check("the inner one fails", error.message, same_email("a"));
+        }
+        let inner = await tx.begin();
+        await User { email: "c", age: 1 }.insert(inner);
+        await inner.commit();
+        await fails("over", async fn() -> null { await User::find().all(inner); }, "the transaction is over");
+    });
+    check("only the inner one is undone", emails(await User::find().order_by_asc(User::id).all(db)), "a c");
+
+    # Postgres gives up the whole transaction after an error.
+    let tx = await db.begin();
+    await User { email: "d", age: 1 }.insert(tx);
+    await fails("the same again", async fn() -> null { await User { email: "d", age: 1 }.insert(tx); }, same_email("d"));
+    if (by(false, true, false)) {
+        await fails("a commit after an error", async fn() -> null { await tx.commit(); }, "a query of this transaction failed, so Postgres saved nothing of it: use `tx.begin()` around what may fail");
+        check("nothing was saved", "{await User::find().count(db)}", "2");
+    } else {
+        await tx.commit();
+        check("the rest was saved", "{await User::find().count(db)}", "3");
+    }
+}
+
 async function connecting() -> null {
-    await fails("another database", async fn() -> null { await Database::connect("mysql://x"); }, "`mysql://x` isn't an address that xorm knows: use `sqlite://shop.db`");
+    await fails("another database", async fn() -> null { await Database::connect("oracle://x"); }, "the address of a database starts with `sqlite://`, `postgres://` or `mysql://`");
     await fails("no file", async fn() -> null { await Database::connect("sqlite://"); }, "`sqlite://` has no file: use `sqlite://shop.db`");
     await fails("no folder", async fn() -> null { await Database::connect("sqlite://none/x.db"); }, "can't open `none/x.db`: unable to open database file");
 
@@ -292,7 +478,8 @@ struct Item {
 }
 
 async function migrating() -> null {
-    let db = await Database::connect("sqlite::memory:");
+    let db = await Database::connect(test_url());
+    await Migrator::fresh(db, []);
     let all = migrations();
     check("one step", "{await Migrator::up(db, all, Some(1))}", "1");
     let status = await Migrator::status(db, all);
@@ -301,24 +488,34 @@ async function migrating() -> null {
 
     # Entities fit the tables, and the defaults are values that xorm can read.
     let shelf = await Shelf { name: "tea" }.insert(db);
-    await db.execute_unprepared("INSERT INTO products (id, category_id, price) VALUES ('936da01f-9abd-4d9d-80c7-02af85c822a8', 1, 12.50)");
+    let id = "'936da01f-9abd-4d9d-80c7-02af85c822a8'";
+    let written = by(id, id, "X'936da01f9abd4d9d80c702af85c822a8'");
+    await db.execute_unprepared("INSERT INTO products (id, category_id, price) VALUES ({written}, 1, 12.50)");
     let items = await shelf.find_related<Item>().filter(Item::created_at.lte(DateTime::now())).all(db);
     let item = items[0];
     check("defaults", "{item.name} {item.price} {item.is_active} {item.in_stock} {DateTime::now().seconds_since(item.created_at) < 5i64}", "it's new 12.5 true 0 true");
-    await fails("a unique column", async fn() -> null { await Shelf { name: "tea" }.insert(db); }, "UNIQUE constraint failed: categories.name");
+    await fails("a unique column", async fn() -> null { await Shelf { name: "tea" }.insert(db); }, by(
+        "UNIQUE constraint failed: categories.name",
+        "duplicate key value violates unique constraint \"categories_name_key\"",
+        "Duplicate entry 'tea' for key 'categories.name'"
+    ));
     await shelf.delete(db);
     check("cascade", "{await Item::find().count(db)}", "0");
 
     # A migration that fails leaves nothing behind.
-    await fails("a mistake", async fn() -> null { await Migrator::up(db, all.append(broken()), None); }, "m20260104_000000_broken: no such table: nowhere. Nothing of it was kept");
-    await fails("nothing was kept", async fn() -> null { await db.execute_unprepared("SELECT * FROM half"); }, "no such table: half");
+    await fails("a mistake", async fn() -> null { await Migrator::up(db, all.append(broken()), None); }, by(
+        "m20260104_000000_broken: no such table: nowhere. Nothing of it was kept",
+        "m20260104_000000_broken: table \"nowhere\" does not exist. Nothing of it was kept",
+        "m20260104_000000_broken: Unknown table '{database_name()}.nowhere'. MySQL can't undo changes to tables, so look at what it did before this"
+    ));
+    if (by(true, true, false)) await fails("nothing was kept", async fn() -> null { await db.execute_unprepared("SELECT * FROM half"); }, by("no such table: half", "relation \"half\" does not exist", ""));
     await fails("a file that is gone", async fn() -> null { await Migrator::up(db, [all[0]], None); }, "`m20260102_000000_add_stock` ran in this database, but its file is missing");
     await fails("twice", async fn() -> null { await Migrator::up(db, all.append(all[0]), None); }, "the migration `m20260101_000000_create_products` is there twice");
 
     check("down", "{await Migrator::down(db, all, Some(1))} {await Migrator::down(db, all, None)}", "1 2");
     check("up again", "{await Migrator::up(db, all, None)}", "3");
     await Shelf { name: "tea" }.insert(db);
-    await db.execute_unprepared("INSERT INTO products (id, category_id, price) VALUES ('a', 1, 1)");
+    await db.execute_unprepared("INSERT INTO products (id, category_id, price) VALUES ({written}, (SELECT id FROM categories), 1)");
     check("fresh", "{await Migrator::fresh(db, all)} {await Shelf::find().count(db)}", "3 0");
 }
 
@@ -326,8 +523,10 @@ async function migrating() -> null {
 async function migrating_together() -> null {
     let path = "target/together.db";
     for (end in ["", "-wal", "-shm"]) delete_file(path + end);
-    let first = await Database::connect("sqlite://{path}");
-    let second = await Database::connect("sqlite://{path}");
+    let url = by("sqlite://{path}", test_url(), test_url());
+    let first = await Database::connect(url);
+    let second = await Database::connect(url);
+    await Migrator::fresh(first, []);
 
     let tasks = [Migrator::up(first, migrations(), None), Migrator::up(second, migrations(), None), Migrator::up(first, migrations(), None)];
     for (task in tasks) await task;
@@ -347,8 +546,17 @@ async function main() -> i32 {
     await relations();
     await keys_of_two();
     await transactions();
+    await transactions_inside();
+    await upserts();
+    await some_columns();
+    await own_sql();
+    await at_the_edges();
     await pool();
-    await connecting();
+    if (by(true, false, false)) {
+        await connecting();
+    } else {
+        await on_a_server();
+    }
 
     echo("all tests passed");
     return 0;
