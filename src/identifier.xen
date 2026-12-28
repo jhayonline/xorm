@@ -1,0 +1,36 @@
+grab { name_of } from "std::types";
+grab { slice, lower, starts_with } from "std::text";
+
+# The name in the database for a variant of an enum such as `enum Products { Table, Id }`:
+# `products` for `Products::Table`, and `category_id` for `Products::CategoryId`. A text is
+# taken as it is.
+export function identifier<E>(name: E) -> string {
+    let json = serialize(name);
+    let kind = name_of<E>();
+    if (!starts_with(json, "\"")) panic("`{kind}` can't name a table or column: use an enum such as `enum Products {{ Table, Id }}`");
+
+    let written: string = deserialize(json);
+    if (kind == "string") return written;
+
+    return snake_case(written == "Table" ? kind : written);
+}
+
+function is_upper(text: string, at: i32) -> bool {
+    if (at < 0 || at >= len(text)) return false;
+
+    let letter = slice(text, at, at + 1);
+    return lower(letter) != letter;
+}
+
+# `CategoryId` is `category_id`, and `HTTPServer` is `http_server`.
+export function snake_case(name: string) -> string {
+    let mut found = "";
+    for (i in range(0, len(name))) {
+        let ends_word = !is_upper(name, i - 1) || (i + 1 < len(name) && !is_upper(name, i + 1));
+        if (i > 0 && is_upper(name, i) && ends_word) found = found + "_";
+
+        found = found + lower(slice(name, i, i + 1));
+    }
+
+    return found;
+}
