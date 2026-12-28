@@ -4,6 +4,7 @@ grab { ColumnDef, ForeignKey, Index, Migration, MigrationStatus, Migrator, Schem
 grab { migrations, broken } from "migrations";
 grab { check, fails } from "checks";
 grab { on_a_server } from "servers";
+grab { generating } from "generating";
 grab { Decimal } from "std::decimal";
 grab { Uuid } from "std::uuid";
 grab { DateTime, sleep_millis } from "std::time";
@@ -609,6 +610,7 @@ async function migrating_together() -> null {
 async function main() -> i32 {
     await migrating();
     await altering();
+    await generating();
     await migrating_together();
     await saving();
     await finding();

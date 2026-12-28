@@ -1,0 +1,109 @@
+grab { Database } from "xorm";
+grab { ColumnInfo, TableInfo, tables_in } from "xorm/tables";
+grab { entities_for, singular } from "xorm/generate";
+grab { by, empty } from "entities";
+grab { check } from "checks";
+grab { join, split } from "std::text";
+
+# The struct called `name` in the text of a file.
+function struct_in(text: string, name: string) -> string {
+    let rest = split(text, "export struct {name} {{\n")[1];
+
+    return split(rest, "\n}}")[0];
+}
+
+# The entities that come out are the ones that the tables were made for.
+async function from_a_database() -> null {
+    let db = await empty();
+    let text = entities_for(await tables_in(db));
+    await db.close();
+
+    let age = by("i64", "i32", "i32");
+    check("a user", struct_in(text, "User"), "    table: Table = \"users\",
+    id: PrimaryKey<i64> = 0,
+    email: Unique<string>,
+    age: {age},
+    nickname: Option<string> = None");
+    check("a key of two", struct_in(text, "PostTag"), "    table: Table = \"post_tags\",
+    post_id: PrimaryKey<BelongsTo<Post>>,
+    tag: PrimaryKey<BelongsTo<Tag>>");
+    check("itself", struct_in(text, "Category"), "    table: Table = \"categories\",
+    id: PrimaryKey<i64> = 0,
+    name: string,
+    parent: Option<BelongsTo<Category>> = None");
+    let hint = "    # JSON: a struct, list or map with the same fields can take the place of `string`.\n";
+    check("every type", struct_in(text, "Product"), "    table: Table = \"products\",
+    id: PrimaryKey<Uuid>,
+    price: Decimal,
+    weight: float,
+    active: bool,
+    made: DateTime,
+    sold: Option<DateTime> = None,
+{hint}    sizes: string,
+{hint}    address: string,
+    stock: i64");
+}
+
+function odd_tables() -> null {
+    let key = ColumnInfo {
+        name: "id",
+        kind: "i64",
+        written: "bigint",
+        is_required: true,
+        is_key: true,
+        is_picked: true
+    };
+    let words = ColumnInfo {
+        name: "size",
+        kind: "string",
+        written: "shirt_size",
+        words: ["Small", "Large"],
+        is_required: true,
+        is_key: false
+    };
+    let odd = ColumnInfo {
+        name: "first-name",
+        kind: "string",
+        written: "text",
+        is_required: false,
+        is_key: false
+    };
+    let text = entities_for([
+        TableInfo { name: "user", columns: [key, words, odd] },
+        TableInfo { name: "users", columns: [key, words] },
+        TableInfo { name: "values", columns: [key] },
+        TableInfo { name: "logs", columns: [words] }
+    ]);
+    check("enums and names", split(text, "from \"xorm\";\n\n")[1], "export enum ShirtSize {{
+    Small,
+    Large
+}}
+
+# Without `first-name`, because a field can't have the name.
+export struct User {{
+    table: Table = \"user\",
+    id: PrimaryKey<i64> = 0,
+    size: ShirtSize
+}}
+
+export struct User2 {{
+    table: Table = \"users\",
+    id: PrimaryKey<i64> = 0,
+    size: ShirtSize
+}}
+
+export struct Value2 {{
+    table: Table = \"values\",
+    id: PrimaryKey<i64> = 0
+}}
+
+# `logs` has no primary key, so it has no entity here.
+");
+}
+
+export async function generating() -> null {
+    let words = ["users", "categories", "addresses", "boxes", "houses", "statuses", "status", "analysis", "people", "movies", "dishes", "news", "gas"];
+    check("one of many", join(words.map(singular), " "), "user category address box house status status analysis person movie dish news gas");
+    odd_tables();
+    await from_a_database();
+}
