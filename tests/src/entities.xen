@@ -1,7 +1,7 @@
 grab { Table, PrimaryKey, Unique, BelongsTo, Database } from "xorm";
 grab { ColumnDef, ForeignKey, ForeignKeyAction, Index, Migration, Migrator, SchemaManager, Table as NewTable } from "xorm/migration";
 grab { get } from "std::env";
-grab { starts_with } from "std::text";
+grab { split, starts_with } from "std::text";
 grab { Decimal } from "std::decimal";
 grab { Uuid } from "std::uuid";
 grab { DateTime } from "std::time";
@@ -157,6 +157,13 @@ export function test_url() -> string {
     let found = get("XORM_TEST_URL");
 
     return found[1] ? found[0] : "sqlite::memory:";
+}
+
+# The end of the address, without options.
+export function database_name() -> string {
+    let parts = split(split(test_url(), "?")[0], "/");
+
+    return parts[len(parts) - 1];
 }
 
 # The one of the three that is for this database.

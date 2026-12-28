@@ -2,7 +2,7 @@
 # statements are prepared, and types that SQLite doesn't know.
 
 grab { ConnectOptions, Database, Value, find_by_sql } from "xorm";
-grab { by, test_url } from "entities";
+grab { by, database_name, test_url } from "entities";
 grab { check, fails } from "checks";
 grab { DateTime } from "std::time";
 grab { Decimal } from "std::decimal";
@@ -121,7 +121,7 @@ async function prepared() -> null {
 
     # An error leaves the connection fit for the next query.
     for (i in range(0, 3)) {
-        await fails("no table", async fn() -> null { await db.execute("SELECT * FROM nowhere WHERE a = ?", [Value::of(1)]); }, by("", "relation \"nowhere\" does not exist", "Table 'shop.nowhere' doesn't exist"));
+        await fails("no table", async fn() -> null { await db.execute("SELECT * FROM nowhere WHERE a = ?", [Value::of(1)]); }, by("", "relation \"nowhere\" does not exist", "Table '{database_name()}.nowhere' doesn't exist"));
     }
     let next = await number(db, "SELECT 7 AS n");
     check("after errors", "{next}", "7");

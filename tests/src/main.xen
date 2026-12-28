@@ -1,5 +1,5 @@
 grab { Database, ConnectOptions, Transaction, Condition, OnConflict, Order, Table, PrimaryKey, BelongsTo, Value, find_by_sql, not } from "xorm";
-grab { Address, Category, Message, Post, PostTag, Product, Seat, Status, Tag, User, by, empty, test_url, with_tables } from "entities";
+grab { database_name, Address, Category, Message, Post, PostTag, Product, Seat, Status, Tag, User, by, empty, test_url, with_tables } from "entities";
 grab { ColumnDef, ForeignKey, Index, Migration, MigrationStatus, Migrator, SchemaManager, Table as NewTable } from "xorm/migration";
 grab { migrations, broken } from "migrations";
 grab { check, fails } from "checks";
@@ -29,13 +29,6 @@ function same_email(email: string) -> string {
         "duplicate key value violates unique constraint \"users_email_key\"",
         "Duplicate entry '{email}' for key 'users.email'"
     );
-}
-
-# The end of the address, without options.
-function database_name() -> string {
-    let parts = split(split(test_url(), "?")[0], "/");
-
-    return parts[len(parts) - 1];
 }
 
 async function saving() -> null {
