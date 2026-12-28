@@ -1,0 +1,67 @@
+grab { place, keys_of, only_key_of } from "table";
+grab { Value, value_of } from "value";
+grab { field_of } from "row";
+grab { join, replace } from "std::text";
+
+# What has to be true of a row of `T`. Conditions on another table don't fit in its queries.
+export struct Condition<T> {
+    sql: string,
+    values: list<Value>
+}
+
+export function Condition::and<T>(left: Condition<T>, right: Condition<T>) -> Condition<T> {
+    return Condition<T> { sql: "({left.sql} AND {right.sql})", values: left.values + right.values };
+}
+
+export function Condition::or<T>(left: Condition<T>, right: Condition<T>) -> Condition<T> {
+    return Condition<T> { sql: "({left.sql} OR {right.sql})", values: left.values + right.values };
+}
+
+export function not<T>(condition: Condition<T>) -> Condition<T> {
+    return Condition<T> { sql: "NOT ({condition.sql})", values: condition.values };
+}
+
+export function compared<T>(name: string, operator: string, value: Value) -> Condition<T> {
+    return Condition<T> { sql: "{place<T>(name)} {operator} ?", values: [value] };
+}
+
+export function matching<T>(name: string, pattern: string) -> Condition<T> {
+    return Condition<T> { sql: "{place<T>(name)} LIKE ? ESCAPE '\\'", values: [Value::Text(pattern)] };
+}
+
+# The text without a meaning for `%` and `_`.
+export function literally(text: string) -> string {
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+}
+
+# The row whose key has this JSON.
+export function is_key<T>(json: string) -> Condition<T> {
+    let key = only_key_of<T>();
+
+    return compared<T>(key.name, "=", value_of(json, key.holds));
+}
+
+# This very row.
+export function of_key<T>(row: T) -> Condition<T> {
+    let mut parts: list<string> = [];
+    let mut values: list<Value> = [];
+    for (key in keys_of<T>()) {
+        parts = parts.append("{place<T>(key.name)} = ?");
+        values = values.append(value_of(field_of(row, key.name), key.holds));
+    }
+
+    return Condition<T> { sql: join(parts, " AND "), values: values };
+}
+
+# The `WHERE` of a query, or nothing.
+export function where_sql<T>(conditions: list<Condition<T>>) -> string {
+    if (len(conditions) == 0) return "";
+
+    let parts = conditions.map(fn(condition: Condition<T>) -> string => condition.sql);
+
+    return " WHERE " + join(parts, " AND ");
+}
+
+export function values_in<T>(conditions: list<Condition<T>>) -> list<Value> {
+    return conditions.flat_map(fn(condition: Condition<T>) -> list<Value> => condition.values);
+}
