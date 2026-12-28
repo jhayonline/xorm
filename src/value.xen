@@ -1,0 +1,110 @@
+grab { Decimal } from "std::decimal";
+grab { slice, split, starts_with, replace, parse_i64, parse_float } from "std::text";
+
+# A value on its way to the database.
+export enum Value {
+    Nothing,
+    Whole(i64),
+    Real(float),
+    Text(string)
+}
+
+# The type without the `Option` around it.
+function inside(holds: string) -> string {
+    if (!starts_with(holds, "Option<")) return holds;
+
+    return slice(holds, 7, len(holds) - 1);
+}
+
+# Dates are compared as texts, so all of them have to be equally long.
+function long_date(text: string) -> string {
+    let date = slice(text, 0, len(text) - 1);
+    let digits = len(date) > 19 ? date : date + ".";
+
+    return digits + slice("000000", 0, 26 - len(digits)) + "Z";
+}
+
+# SQLite keeps a number with a fraction as a float, which is exact up to 15 digits.
+function check_decimal(text: string) -> null {
+    let digits = replace(text, "-", "");
+    let number = replace(digits, ".", "");
+    let exact = match parse_i64(number) {
+        Some(value) => value < 1000000000000000i64
+        None => false
+    };
+
+    if (number != digits && !exact) panic("SQLite keeps 15 digits of a decimal, and {text} has more");
+}
+
+# What the database gets for a value that is written as JSON.
+export function value_of(json: string, holds: string) -> Value {
+    if (json == "null") return Value::Nothing;
+    if (json == "true") return Value::Whole(1i64);
+    if (json == "false") return Value::Whole(0i64);
+    if (starts_with(json, "[") || starts_with(json, "{{")) return Value::Text(json);
+
+    let kind = inside(holds);
+
+    if (!starts_with(json, "\"")) {
+        if (kind == "float") return Value::Real(deserialize(json));
+
+        return Value::Whole(deserialize(json));
+    }
+
+    let text: string = deserialize(json);
+
+    if (kind == "DateTime") return Value::Text(long_date(text));
+    if (kind == "Decimal") check_decimal(text);
+
+    return Value::Text(text);
+}
+
+# SQLite writes very small and very large numbers as `1.5e-07`, which isn't a decimal.
+function plain_decimal(text: string) -> string {
+    let parts = split(text, "e");
+
+    if (len(parts) != 2) return text;
+
+    let power = match parse_i64(replace(parts[1], "+", "")) {
+        Some(value) => value
+        None => 0i64
+    };
+    let ten = Decimal::whole(10i64);
+    let mut number = Decimal::of(parts[0]);
+    for (step in range(0i64, power)) number = number * ten;
+    for (step in range(power, 0i64)) number = number / ten;
+
+    return "{number}";
+}
+
+# What the database gave, as the JSON of a field of this type. A value that doesn't fit is
+# written as a text, so that reading the row says which field it is.
+export function json_of(cell: Option<string>, holds: string) -> string {
+    return match cell {
+        Some(text) => json_of_text(text, inside(holds))
+        None => "null"
+    };
+}
+
+function json_of_text(text: string, kind: string) -> string {
+    if (kind == "bool" && text == "1") return "true";
+    if (kind == "bool" && text == "0") return "false";
+    if (kind == "Decimal") return serialize(plain_decimal(text));
+
+    let is_number = kind == "i32" || kind == "i64" || kind == "float";
+    if (is_number && is_some(parse_float(text))) return text;
+
+    let is_list = starts_with(kind, "list<") || starts_with(kind, "map<") || starts_with(kind, "tuple<");
+    if (is_list) return text;
+
+    let is_object = kind != "string" && (starts_with(text, "{{") || starts_with(text, "["));
+
+    return is_object ? text : serialize(text);
+}
+
+function is_some(number: Option<float>) -> bool {
+    return match number {
+        Some(value) => true
+        None => false
+    };
+}
