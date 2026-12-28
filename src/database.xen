@@ -1,0 +1,249 @@
+grab { Value } from "value";
+grab { open, execute, prepare, bind_i64, bind_float, bind_string, bind_null, step, column_count, column_is_null, column_string, finalize, close } from "std::db";
+grab { slice, starts_with } from "std::text";
+grab { sleep_millis, monotonic_millis } from "std::time";
+
+export struct ConnectOptions {
+    url: string,
+    max_connections: i32 = 10,
+    # How long a query waits when all connections are in use.
+    acquire_timeout_ms: i64 = 8000
+}
+
+# A pool of connections. Each query borrows one, so tasks don't wait for each other. All
+# copies of a `Database` are the same pool.
+export struct Database {
+    path: string,
+    timeout_ms: i64,
+    # What SQLite calls each connection: 0 before it is opened and `CLOSED` at the end.
+    handles: list<i64>,
+    busy: list<bool>
+}
+
+const CLOSED: i64 = -1;
+
+# `sqlite://shop.db` is a file, which is made if there is none, and `sqlite::memory:` is a
+# database that is gone when the program ends.
+export async function Database::connect(url: string) -> Database {
+    return await Database::connect_with(ConnectOptions { url: url });
+}
+
+export async function Database::connect_with(options: ConnectOptions) -> Database {
+    let url = options.url;
+    if (!starts_with(url, "sqlite:")) panic("`{url}` isn't an address that xorm knows: use `sqlite://shop.db`");
+    if (options.max_connections < 1) panic("a pool has at least one connection, not {options.max_connections}");
+
+    let start = starts_with(url, "sqlite://") ? 9 : 7;
+    let path = slice(url, start, len(url));
+    if (len(path) == 0) panic("`{url}` has no file: use `sqlite://shop.db`");
+
+    # Every connection to `:memory:` would have a database of its own.
+    let count = path == ":memory:" ? 1 : options.max_connections;
+    let db = Database {
+        path: path,
+        timeout_ms: options.acquire_timeout_ms,
+        handles: range(0, count).map(fn(i: i32) -> i64 => 0i64),
+        busy: range(0, count).map(fn(i: i32) -> bool => false)
+    };
+
+    # A wrong path fails here, and not at the first query.
+    db.give_back(db.lend());
+    return db;
+}
+
+function connection(path: string) -> i64 {
+    let handle = open(path);
+    execute(handle, "PRAGMA foreign_keys = ON");
+
+    # Reading and writing can go on at the same time.
+    if (path != ":memory:") execute(handle, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
+
+    return handle;
+}
+
+# A connection for one user. Waits if all are in use.
+export function Database::lend(db: Database) -> i64 {
+    let mut handles = db.handles;
+    let mut busy = db.busy;
+    let start = monotonic_millis();
+
+    while (true) {
+        for (i in range(0, len(busy))) {
+            if (handles[i] == CLOSED) panic("the database is closed");
+            if (busy[i]) skip;
+
+            busy[i] = true;
+            if (handles[i] != 0i64) return handles[i];
+
+            try {
+                handles[i] = connection(db.path);
+            } catch (error) {
+                busy[i] = false;
+                panic("can't open `{db.path}`: {error.message}");
+            }
+
+            return handles[i];
+        }
+
+        if (monotonic_millis() - start > db.timeout_ms) {
+            panic("all {len(busy)} connections are still in use after {db.timeout_ms} ms: is there a transaction without `commit`?");
+        }
+        sleep_millis(1i64);
+    }
+
+    return 0i64;
+}
+
+export function Database::give_back(db: Database, handle: i64) -> null {
+    let mut busy = db.busy;
+    for (i in range(0, len(busy))) {
+        if (db.handles[i] == handle) busy[i] = false;
+    }
+}
+
+# Waits for the queries that are running. After it, the database can't be used any more.
+export async function Database::close(db: Database) -> null {
+    let mut handles = db.handles;
+    for (i in range(0, len(handles))) {
+        while (db.busy[i]) sleep_millis(1i64);
+
+        let handle = handles[i];
+        handles[i] = CLOSED;
+        if (handle > 0i64) close(handle);
+    }
+}
+
+# --- Transactions ---
+
+# Several changes that all happen or not at all. It has a connection of its own.
+export struct Transaction {
+    db: Database,
+    handle: i64,
+    # One value, which all copies of the transaction see.
+    over: list<bool>
+}
+
+export async function Database::begin(db: Database) -> Transaction {
+    let handle = db.lend();
+    try {
+        # Takes the right to write now, as it can't be refused halfway then.
+        execute(handle, "BEGIN IMMEDIATE");
+    } catch (error) {
+        db.give_back(handle);
+        panic(error.message);
+    }
+
+    return Transaction {
+        db: db,
+        handle: handle,
+        over: [false]
+    };
+}
+
+export function Transaction::lend(tx: Transaction) -> i64 {
+    if (tx.over[0]) panic("the transaction is over");
+
+    return tx.handle;
+}
+
+export function Transaction::give_back(tx: Transaction, handle: i64) -> null {
+    return null;
+}
+
+function finish(tx: Transaction, sql: string) -> null {
+    let handle = tx.lend();
+    execute(handle, sql);
+
+    let mut over = tx.over;
+    over[0] = true;
+    tx.db.give_back(handle);
+}
+
+export async function Transaction::commit(tx: Transaction) -> null {
+    finish(tx, "COMMIT");
+}
+
+export async function Transaction::rollback(tx: Transaction) -> null {
+    finish(tx, "ROLLBACK");
+}
+
+# Commits when `work` is done, and rolls back if it raises an error.
+export async function Database::transaction<R>(db: Database, work: fn(Transaction) -> Task<R>) -> R {
+    let tx = await db.begin();
+    try {
+        let result = await work(tx);
+        await tx.commit();
+
+        return result;
+    } catch (error) {
+        if (!tx.over[0]) await tx.rollback();
+        panic(error.message);
+    }
+}
+
+# --- Running SQL ---
+
+# Runs SQL as it is, such as `CREATE TABLE`. Never put text from outside in it.
+export async function Database::execute_unprepared(db: Database, sql: string) -> null {
+    run(db, sql);
+}
+
+export async function Transaction::execute_unprepared(tx: Transaction, sql: string) -> null {
+    run(tx, sql);
+}
+
+function run<C>(db: C, sql: string) -> null {
+    let handle = db.lend();
+    try {
+        execute(handle, sql);
+    } catch (error) {
+        db.give_back(handle);
+        panic(error.message);
+    }
+    db.give_back(handle);
+}
+
+# The rows that a query gives, each with a text for every column, or `None` for a null.
+export function fetch<C>(db: C, sql: string, values: list<Value>) -> list<list<Option<string>>> {
+    let handle = db.lend();
+    let mut rows: list<list<Option<string>>> = [];
+    try {
+        rows = read(handle, sql, values);
+    } catch (error) {
+        db.give_back(handle);
+        panic(error.message);
+    }
+    db.give_back(handle);
+
+    return rows;
+}
+
+function read(handle: i64, sql: string, values: list<Value>) -> list<list<Option<string>>> {
+    let statement = prepare(handle, sql);
+    let mut rows: list<list<Option<string>>> = [];
+    try {
+        for (i in range(0, len(values))) bind(statement, i + 1, values[i]);
+        while (step(statement)) rows = rows.append(range(0, column_count(statement)).map(fn(i: i32) -> Option<string> => cell(statement, i)));
+    } catch (error) {
+        finalize(statement);
+        panic(error.message);
+    }
+    finalize(statement);
+
+    return rows;
+}
+
+function bind(statement: i64, place: i32, value: Value) -> null {
+    return match value {
+        Nothing => bind_null(statement, place)
+        Whole(number) => bind_i64(statement, place, number)
+        Real(number) => bind_float(statement, place, number)
+        Text(text) => bind_string(statement, place, text)
+    };
+}
+
+function cell(statement: i64, place: i32) -> Option<string> {
+    if (column_is_null(statement, place)) return None;
+
+    return Some(column_string(statement, place));
+}
