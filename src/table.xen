@@ -1,10 +1,12 @@
-grab { fields_of, name_of, AliasInfo, FieldInfo } from "std::types";
-grab { join, replace } from "std::text";
+grab { fields_of, name_of, FieldInfo } from "std::types";
+grab { join, replace, slice } from "std::text";
 
 # Whether a field is a `Table`, `PrimaryKey` and so on, also inside of another: one that is a
 # `PrimaryKey<BelongsTo<User>>` is both.
 export function is_a(field: FieldInfo, alias: string) -> bool {
-    return field.aliases.find(fn(item: AliasInfo) -> bool => item.name == alias) >= 0;
+    for (item in field.aliases) if (item.name == alias) return true;
+
+    return false;
 }
 
 # The name of the table that keeps rows of `T`.
@@ -12,13 +14,19 @@ export function table_of<T>() -> string {
     for (field in fields_of<T>()) {
         if (is_a(field, "Table")) {
             return match field.default {
-                Some(name) => deserialize<string>(name)
+                Some(name) => text_in(name)
                 None => ""
             };
         }
     }
 
     panic("`{name_of<T>()}` has no field that says its table, such as `table: Table = \"users\"`");
+}
+
+# The text that this JSON is. Most names have nothing in them that JSON writes differently, and
+# every query needs one.
+function text_in(json: string) -> string {
+    return contains(json, "\\") ? deserialize<string>(json) : slice(json, 1, len(json) - 1);
 }
 
 # The fields that are in the database.
@@ -44,9 +52,9 @@ export function only_key_of<T>() -> FieldInfo {
 }
 
 export function quoted(name: string) -> string {
-    let safe = replace(name, "\"", "\"\"");
+    let safe = contains(name, "\"") ? replace(name, "\"", "\"\"") : name;
 
-    return "\"{safe}\"";
+    return "\"" + safe + "\"";
 }
 
 # A column with its table. SQLite takes a name alone that it doesn't know for a text.
@@ -57,7 +65,8 @@ export function place<T>(name: string) -> string {
 # All columns, in the order of the fields.
 export function places<T>() -> string {
     let table = quoted(table_of<T>());
-    let names = columns_of<T>().map(fn(column: FieldInfo) -> string => "{table}.{quoted(column.name)}");
+    let mut names: list<string> = [];
+    for (field in fields_of<T>()) if (!field.constant) names = names.append(table + "." + quoted(field.name));
 
     return join(names, ", ");
 }
