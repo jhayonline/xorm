@@ -1,0 +1,160 @@
+grab { Condition, is_among, of_key, of_columns, where_sql, values_in } from "condition";
+grab { OnConflict, conflict_sql } from "conflict";
+grab { DbBackend, is_mysql } from "backend";
+grab { Transaction, ask, fetch } from "database";
+grab { columns_of, keys_of, table_of, places, quoted } from "table";
+grab { field_of, has_new_key, rows_of, values_of } from "row";
+grab { Value } from "value";
+grab { FieldInfo, name_of } from "std::types";
+grab { join } from "std::text";
+
+# How many values one query may have. SQLite takes 32766 and the others 65535.
+const MOST: i32 = 32000;
+
+# All rows are saved, or none.
+export async function insert_rows<T, C>(rows: list<T>, db: C) -> list<T> {
+    if (len(rows) == 0) return [];
+
+    let size = is_mixed(rows, db.get_database_backend()) ? 1 : rows_in_one<T>();
+    if (len(rows) <= size) return insert_part(rows, db);
+
+    return await db.transaction(async fn(tx: Transaction) -> list<T> {
+        let mut saved: list<T> = [];
+        for (part in parts_of(rows, size)) saved = saved + insert_part(part, tx);
+
+        return saved;
+    });
+}
+
+export async function upsert_rows<T, C>(rows: list<T>, conflict: OnConflict<T>, db: C) -> list<T> {
+    if (len(rows) == 0) return [];
+
+    return await db.transaction(async fn(tx: Transaction) -> list<T> {
+        let mut saved: list<T> = [];
+        for (part in parts_of(rows, rows_in_one<T>())) saved = saved + upsert_part(part, conflict, tx);
+
+        return saved;
+    });
+}
+
+function rows_in_one<T>() -> i32 {
+    return MOST / len(columns_of<T>());
+}
+
+function parts_of<T>(rows: list<T>, size: i32) -> list<list<T>> {
+    return range(0, (len(rows) + size - 1) / size).map(fn(i: i32) -> list<T> {
+        let start = i * size;
+        let end = start + size < len(rows) ? start + size : len(rows);
+
+        return range(start, end).map(fn(at: i32) -> T => rows[at]);
+    });
+}
+
+# MySQL only says which keys it picked if it picked all of them.
+function is_mixed<T>(rows: list<T>, backend: DbBackend) -> bool {
+    if (!is_mysql(backend)) return false;
+
+    let first = has_new_key(rows[0]);
+    return rows.find(fn(row: T) -> bool => has_new_key(row) != first) >= 0;
+}
+
+# --- One query ---
+
+# A `?` for each value. The database picks a new key itself.
+function marks<T>(row: T, backend: DbBackend) -> string {
+    let picks = match backend {
+        Postgres => "DEFAULT"
+        _ => "NULL"
+    };
+    let is_new = has_new_key(row);
+    let all = columns_of<T>().map(fn(column: FieldInfo) -> string => is_new && column.alias == "PrimaryKey" ? picks : "?");
+
+    return "(" + join(all, ", ") + ")";
+}
+
+function insert_sql<T>(rows: list<T>, backend: DbBackend) -> string {
+    let names = join(columns_of<T>().map(fn(column: FieldInfo) -> string => quoted(column.name)), ", ");
+    # Most rows are alike, so the marks are only made again if they aren't.
+    let for_new = marks_for(rows, true, backend);
+    let for_known = marks_for(rows, false, backend);
+    let groups = join(rows.map(fn(row: T) -> string => has_new_key(row) ? for_new : for_known), ", ");
+
+    return "INSERT INTO {quoted(table_of<T>())} ({names}) VALUES {groups}";
+}
+
+function marks_for<T>(rows: list<T>, is_new: bool, backend: DbBackend) -> string {
+    let at = rows.find(fn(row: T) -> bool => has_new_key(row) == is_new);
+
+    return at < 0 ? "" : marks(rows[at], backend);
+}
+
+function insert_part<T, C>(rows: list<T>, db: C) -> list<T> {
+    let backend = db.get_database_backend();
+    let sql = insert_sql(rows, backend);
+    let values = rows.flat_map(fn(row: T) -> list<Value> => values_of(row));
+    if (!is_mysql(backend)) return rows_of<T>(fetch(db, "{sql} RETURNING {places<T>()}", values));
+
+    let first = ask(db, sql, values).last_id;
+    if (!has_new_key(rows[0])) return known_again(rows, db);
+
+    return picked(first, len(rows), db);
+}
+
+function upsert_part<T, C>(rows: list<T>, conflict: OnConflict<T>, db: C) -> list<T> {
+    let backend = db.get_database_backend();
+    let sql = insert_sql(rows, backend) + conflict_sql(conflict, backend);
+    let values = rows.flat_map(fn(row: T) -> list<Value> => values_of(row));
+    let gives_all = !is_mysql(backend) && !conflict.does_nothing;
+    if (gives_all) return rows_of<T>(fetch(db, "{sql} RETURNING {places<T>()}", values));
+
+    ask(db, sql, values);
+    return rows.map(fn(row: T) -> T => the_one(of_columns(row, conflict.columns), db));
+}
+
+# --- Reading rows again, for databases that don't give them back ---
+
+function matching_rows<T, C>(condition: Condition<T>, db: C) -> list<T> {
+    let sql = "SELECT {places<T>()} FROM {quoted(table_of<T>())}{where_sql([condition])}";
+
+    return rows_of<T>(fetch(db, sql, condition.values));
+}
+
+export function the_one<T, C>(condition: Condition<T>, db: C) -> T {
+    let rows = matching_rows(condition, db);
+    if (len(rows) == 0) panic("this `{name_of<T>()}` isn't in the database any more");
+
+    return rows[0];
+}
+
+function known_again<T, C>(rows: list<T>, db: C) -> list<T> {
+    if (len(rows) == 1 || len(keys_of<T>()) > 1) return rows.map(fn(row: T) -> T => the_one(of_key(row), db));
+
+    let name = keys_of<T>()[0].name;
+    return in_order<T, C>(rows.map(fn(row: T) -> string => field_of(row, name)), db);
+}
+
+# The keys of the rows of one `INSERT` follow each other.
+function picked<T, C>(first: i64, count: i32, db: C) -> list<T> {
+    if (count == 1) return in_order<T, C>(["{first}"], db);
+
+    let step: i64 = match fetch(db, "SELECT @@auto_increment_increment", [])[0][0] {
+        Some(step) => deserialize<i64>(step)
+        None => 1i64
+    };
+
+    return in_order<T, C>(range(0i64, i64(count)).map(fn(i: i64) -> string => "{first + i * step}"), db);
+}
+
+function in_order<T, C>(keys: list<string>, db: C) -> list<T> {
+    let name = keys_of<T>()[0].name;
+    let mut found: map<string, T> = {};
+    for (row in matching_rows(is_among<T>(keys), db)) found[field_of(row, name)] = row;
+
+    let mut rows: list<T> = [];
+    for (key in keys) {
+        if (!contains(found, key)) panic("a new `{name_of<T>()}` isn't in the database any more");
+        rows = rows.append(found[key]);
+    }
+
+    return rows;
+}
