@@ -1,0 +1,199 @@
+grab { Database, Transaction, fetch } from "database";
+grab { SchemaManager } from "manager";
+grab { Value } from "value";
+grab { quoted } from "table";
+grab { DateTime, monotonic_millis } from "std::time";
+
+# One change to the tables, and how to take it back.
+export struct Migration {
+    name: string,
+    up: fn(SchemaManager) -> Task<null>,
+    down: fn(SchemaManager) -> Task<null>,
+    # Tells whether the file changed after it ran. Without one, nobody looks.
+    checksum: string = ""
+}
+
+export struct MigrationStatus {
+    name: string,
+    applied: bool
+}
+
+export struct Migrator {}
+
+# Says what happens. A program can leave it out.
+type Report = fn(string) -> null;
+
+# Where a database remembers what ran.
+const TABLE: string = "CREATE TABLE IF NOT EXISTS xorm_migrations (version TEXT NOT NULL PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)";
+
+struct Applied {
+    version: string,
+    checksum: string
+}
+
+function applied_in<C>(db: C) -> list<Applied> {
+    let rows = fetch(db, "SELECT version, checksum FROM xorm_migrations ORDER BY version", []);
+
+    return rows.map(fn(row: list<Option<string>>) -> Applied => Applied { version: text_of(row[0]), checksum: text_of(row[1]) });
+}
+
+function text_of(cell: Option<string>) -> string {
+    return match cell {
+        Some(text) => text
+        None => ""
+    };
+}
+
+function is_applied(applied: list<Applied>, name: string) -> bool {
+    return applied.find(fn(item: Applied) -> bool => item.version == name) >= 0;
+}
+
+# What would make a run unpredictable.
+function check_all(applied: list<Applied>, migrations: list<Migration>) -> null {
+    let mut seen: map<string, string> = {};
+    for (migration in migrations) {
+        if (contains(seen, migration.name)) panic("the migration `{migration.name}` is there twice");
+        seen[migration.name] = migration.checksum;
+    }
+
+    for (item in applied) {
+        if (!contains(seen, item.version)) panic("`{item.version}` ran in this database, but its file is missing");
+
+        let now = seen[item.version];
+        if (now != "" && item.checksum != "" && now != item.checksum) {
+            panic("`{item.version}` was changed after it ran. Put it back and write a new migration for the change, or take it back with `ace migrate down` before you edit it");
+        }
+    }
+}
+
+# Does the work of one migration if nobody else did it in the meantime. The transaction is
+# the only one that can write, so of several servers that start at once one runs it.
+async function apply(db: Database, migration: Migration, report: Report) -> null {
+    let start = monotonic_millis();
+    let done = await db.transaction(async fn(tx: Transaction) -> bool {
+        if (is_applied(applied_in(tx), migration.name)) return false;
+
+        let up = migration.up;
+        await up(SchemaManager { tx: tx });
+
+        let now = DateTime::now().to_text();
+        fetch(tx, "INSERT INTO xorm_migrations VALUES (?, ?, ?)", [Value::Text(migration.name), Value::Text(migration.checksum), Value::Text(now)]);
+
+        return true;
+    });
+
+    if (done) report("Applied {migration.name} ({monotonic_millis() - start} ms)");
+}
+
+async function revert(db: Database, migration: Migration, report: Report) -> null {
+    let start = monotonic_millis();
+    let done = await db.transaction(async fn(tx: Transaction) -> bool {
+        if (!is_applied(applied_in(tx), migration.name)) return false;
+
+        let down = migration.down;
+        await down(SchemaManager { tx: tx });
+        fetch(tx, "DELETE FROM xorm_migrations WHERE version = ?", [Value::Text(migration.name)]);
+
+        return true;
+    });
+
+    if (done) report("Took back {migration.name} ({monotonic_millis() - start} ms)");
+}
+
+# An error says which migration it is from.
+async function run_one(migration: Migration, work: Task<null>) -> null {
+    try {
+        await work;
+    } catch (error) {
+        panic("{migration.name}: {error.message}. Nothing of it was kept");
+    }
+}
+
+function quiet(message: string) -> null {
+    return null;
+}
+
+# Runs those that haven't run in this database, or only the next `steps`.
+export async function Migrator::up(db: Database, migrations: list<Migration>, steps: Option<i32>) -> i32 {
+    return await Migrator::up_with(db, migrations, steps, quiet);
+}
+
+export async function Migrator::up_with(db: Database, migrations: list<Migration>, steps: Option<i32>, report: fn(string) -> null) -> i32 {
+    await db.execute_unprepared(TABLE);
+    let applied = applied_in(db);
+    check_all(applied, migrations);
+
+    let mut pending = migrations.filter(fn(item: Migration) -> bool => !is_applied(applied, item.name));
+    pending = first(pending, steps);
+    for (migration in pending) await run_one(migration, apply(db, migration, report));
+
+    return len(pending);
+}
+
+# Takes back the last `steps`, or all.
+export async function Migrator::down(db: Database, migrations: list<Migration>, steps: Option<i32>) -> i32 {
+    return await Migrator::down_with(db, migrations, steps, quiet);
+}
+
+export async function Migrator::down_with(db: Database, migrations: list<Migration>, steps: Option<i32>, report: fn(string) -> null) -> i32 {
+    await db.execute_unprepared(TABLE);
+    let applied = applied_in(db);
+    let mut there: list<Migration> = [];
+    for (migration in migrations) if (is_applied(applied, migration.name)) there = [migration] + there;
+    for (item in applied) {
+        let has_file = migrations.find(fn(migration: Migration) -> bool => migration.name == item.version) >= 0;
+        if (!has_file) panic("`{item.version}` ran in this database, but its file is missing");
+    }
+
+    there = first(there, steps);
+    for (migration in there) await run_one(migration, revert(db, migration, report));
+
+    return len(there);
+}
+
+function first(migrations: list<Migration>, steps: Option<i32>) -> list<Migration> {
+    let most = match steps {
+        Some(steps) => steps
+        None => len(migrations)
+    };
+    let count = most < len(migrations) ? most : len(migrations);
+
+    return range(0, count).map(fn(i: i32) -> Migration => migrations[i]);
+}
+
+export async function Migrator::status(db: Database, migrations: list<Migration>) -> list<MigrationStatus> {
+    await db.execute_unprepared(TABLE);
+    let applied = applied_in(db);
+
+    return migrations.map(fn(item: Migration) -> MigrationStatus => MigrationStatus {
+        name: item.name,
+        applied: is_applied(applied, item.name)
+    });
+}
+
+# Drops every table with all that is in it, and starts again.
+export async function Migrator::fresh(db: Database, migrations: list<Migration>) -> i32 {
+    await drop_everything(db);
+
+    return await Migrator::up(db, migrations, None);
+}
+
+export async function drop_everything(db: Database) -> null {
+    await db.transaction(async fn(tx: Transaction) -> null {
+        # Rows that belong to each other can go in any order then.
+        await tx.execute_unprepared("PRAGMA defer_foreign_keys = ON");
+
+        for (kind in ["trigger", "view"]) {
+            for (name in names_of(tx, kind)) await tx.execute_unprepared("DROP {kind} {quoted(name)}");
+        }
+        let tables = names_of(tx, "table");
+        for (name in tables) await tx.execute_unprepared("DELETE FROM {quoted(name)}");
+        for (name in tables) await tx.execute_unprepared("DROP TABLE {quoted(name)}");
+    });
+}
+
+function names_of(tx: Transaction, kind: string) -> list<string> {
+    let rows = fetch(tx, "SELECT name FROM sqlite_master WHERE type = ? AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'", [Value::Text(kind)]);
+
+    return rows.map(fn(row: list<Option<string>>) -> string => text_of(row[0]));
+}
