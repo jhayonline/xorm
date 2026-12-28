@@ -1,0 +1,155 @@
+grab { Condition, compared, matching, literally, of_key, is_key } from "condition";
+grab { UpdateOne, UpdateMany, DeleteMany } from "change";
+grab { columns_of, table_of, place, places, quoted } from "table";
+grab { related, related_through } from "relation";
+grab { Select } from "select";
+grab { fetch } from "database";
+grab { Value, value_of } from "value";
+grab { rows_of, values_of } from "row";
+grab { join } from "std::text";
+grab { name_of, FieldInfo } from "std::types";
+
+# What a field is in the table. The value of each is an ordinary one: `user.id` is a number.
+export type Table = const string;
+export type PrimaryKey<T> = T;
+export type Unique<T> = T;
+export type BelongsTo<T> = T::PrimaryKey;
+
+# The type of the primary key of `T`.
+export type KeyOf<T> = T::PrimaryKey;
+
+# --- Finding ---
+
+export function find<T>() -> Select<T> {
+    return Select<T> { conditions: [] };
+}
+
+export function find_by_id<T>(id: KeyOf<T>) -> Select<T> {
+    return find<T>().filter(is_key<T>(serialize(id)));
+}
+
+# The rows of `U` that belong to this one, or the one that this row belongs to.
+export function find_related<U, T>(row: T) -> Select<U> {
+    return find<U>().filter(related<U, T>(row));
+}
+
+# The rows of `U` that a table between them, `Link`, connects to this one.
+export function find_related_via<U, Link, T>(row: T) -> Select<U> {
+    return find<U>().filter(related_through<U, Link, T>(row));
+}
+
+# --- Saving ---
+
+# Gives the row as the database has it, with the primary key that it got.
+export async function insert<T, C>(row: T, db: C) -> T {
+    let rows = await insert_many<T, C>([row], db);
+
+    return rows[0];
+}
+
+# All rows are saved, or none.
+export async function insert_many<T, C>(rows: list<T>, db: C) -> list<T> {
+    if (len(rows) == 0) return [];
+
+    let columns = columns_of<T>();
+    let names = columns.map(fn(column: FieldInfo) -> string => quoted(column.name));
+    let marks = join(columns.map(fn(column: FieldInfo) -> string => "?"), ", ");
+    let groups = join(rows.map(fn(row: T) -> string => "({marks})"), ", ");
+    let values = rows.flat_map(fn(row: T) -> list<Value> => values_of(row));
+
+    let table = quoted(table_of<T>());
+    let listed = join(names, ", ");
+    let sql = "INSERT INTO {table} ({listed}) VALUES {groups} RETURNING {places<T>()}";
+
+    return rows_of<T>(fetch(db, sql, values));
+}
+
+export function update<T>(row: T) -> UpdateOne<T> {
+    return UpdateOne<T> { condition: of_key(row), names: [], values: [] };
+}
+
+export function update_many<T>() -> UpdateMany<T> {
+    return UpdateMany<T> { conditions: [], names: [], values: [] };
+}
+
+export async function delete<T, C>(row: T, db: C) -> null {
+    await DeleteMany<T> { conditions: [of_key(row)] }.exec(db);
+}
+
+export function delete_by_id<T>(id: KeyOf<T>) -> DeleteMany<T> {
+    return DeleteMany<T> { conditions: [is_key<T>(serialize(id))] };
+}
+
+export function delete_many<T>() -> DeleteMany<T> {
+    return DeleteMany<T> { conditions: [] };
+}
+
+# --- Conditions on a field: `User::age.gt(18)` ---
+
+export function eq<T, V>(field: Field<T, V>, value: V) -> Condition<T> {
+    return compared<T>(field.name, "IS", value_of(serialize(value), name_of<V>()));
+}
+
+export function ne<T, V>(field: Field<T, V>, value: V) -> Condition<T> {
+    return compared<T>(field.name, "IS NOT", value_of(serialize(value), name_of<V>()));
+}
+
+export function gt<T, V>(field: Field<T, V>, value: V) -> Condition<T> {
+    return compared<T>(field.name, ">", value_of(serialize(value), name_of<V>()));
+}
+
+export function gte<T, V>(field: Field<T, V>, value: V) -> Condition<T> {
+    return compared<T>(field.name, ">=", value_of(serialize(value), name_of<V>()));
+}
+
+export function lt<T, V>(field: Field<T, V>, value: V) -> Condition<T> {
+    return compared<T>(field.name, "<", value_of(serialize(value), name_of<V>()));
+}
+
+export function lte<T, V>(field: Field<T, V>, value: V) -> Condition<T> {
+    return compared<T>(field.name, "<=", value_of(serialize(value), name_of<V>()));
+}
+
+export function between<T, V>(field: Field<T, V>, least: V, most: V) -> Condition<T> {
+    return gte(field, least).and(lte(field, most));
+}
+
+export function is_in<T, V>(field: Field<T, V>, values: list<V>) -> Condition<T> {
+    let marks = join(values.map(fn(value: V) -> string => "?"), ", ");
+
+    return Condition<T> {
+        sql: "{place<T>(field.name)} IN ({marks})",
+        values: values.map(fn(value: V) -> Value => value_of(serialize(value), name_of<V>()))
+    };
+}
+
+export function is_not_in<T, V>(field: Field<T, V>, values: list<V>) -> Condition<T> {
+    let found = is_in(field, values);
+
+    return Condition<T> { sql: "NOT ({found.sql})", values: found.values };
+}
+
+export function is_null<T, V>(field: Field<T, V>) -> Condition<T> {
+    return Condition<T> { sql: "{place<T>(field.name)} IS NULL", values: [] };
+}
+
+export function is_not_null<T, V>(field: Field<T, V>) -> Condition<T> {
+    return Condition<T> { sql: "{place<T>(field.name)} IS NOT NULL", values: [] };
+}
+
+# `%` stands for any text and `_` for one character. Case doesn't matter for A to Z.
+export function like<T, V>(field: Field<T, V>, pattern: string) -> Condition<T> {
+    return compared<T>(field.name, "LIKE", Value::Text(pattern));
+}
+
+export function contains<T, V>(field: Field<T, V>, text: string) -> Condition<T> {
+    return matching<T>(field.name, "%{literally(text)}%");
+}
+
+export function starts_with<T, V>(field: Field<T, V>, text: string) -> Condition<T> {
+    return matching<T>(field.name, "{literally(text)}%");
+}
+
+export function ends_with<T, V>(field: Field<T, V>, text: string) -> Condition<T> {
+    return matching<T>(field.name, "%{literally(text)}");
+}

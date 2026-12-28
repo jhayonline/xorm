@@ -1,0 +1,10 @@
+# xorm, the Xenith object relational mapper. Everything a program needs comes from here:
+#
+#     grab { Database, Table, PrimaryKey } from "xorm";
+
+grab { Table, PrimaryKey, Unique, BelongsTo, KeyOf } from "entity";
+grab { Database, ConnectOptions, Transaction } from "database";
+grab { Condition, not } from "condition";
+grab { Select, Pages } from "select";
+grab { UpdateOne, UpdateMany, DeleteMany } from "change";
+grab { Value } from "value";
