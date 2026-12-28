@@ -10,6 +10,8 @@ grab { Uuid } from "std::uuid";
 grab { DateTime, sleep_millis } from "std::time";
 grab { join, slice, split, starts_with } from "std::text";
 grab { remove as delete_file } from "std::fs";
+grab { args } from "std::env";
+grab { run } from "std::process";
 
 function emails(users: list<User>) -> string {
     return join(users.map(fn(user: User) -> string => user.email), " ");
@@ -442,7 +444,30 @@ async function transactions_inside() -> null {
     }
 }
 
+# Many programs open a new file at the same moment. Each is this program with the word `open`.
+function opening_together() -> null {
+    let path = "target/opening.db";
+    let program = args()[0];
+    for (round in range(0, 10)) {
+        for (end in ["", "-wal", "-shm"]) delete_file(path + end);
+        let result = run("sh", ["-c", "for i in 1 2 3 4 5 6 7 8; do \"$1\" open \"$2\" 2>&1 & done; wait", "sh", program, path]);
+        match result {
+            Pass(done) => check("a new file for many", done.stdout, "")
+            Fail(error) => check("a new file for many", error.message, "")
+        }
+    }
+}
+
+async function open_file(path: string) -> i32 {
+    let db = await Database::connect("sqlite://{path}");
+    await db.execute_unprepared("CREATE TABLE IF NOT EXISTS a (id INTEGER)");
+    await db.close();
+
+    return 0;
+}
+
 async function connecting() -> null {
+    opening_together();
     await fails("another database", async fn() -> null { await Database::connect("oracle://x"); }, "the address of a database starts with `sqlite://`, `postgres://` or `mysql://`");
     await fails("no file", async fn() -> null { await Database::connect("sqlite://"); }, "`sqlite://` has no file: use `sqlite://shop.db`");
     await fails("no folder", async fn() -> null { await Database::connect("sqlite://none/x.db"); }, "can't open `none/x.db`: unable to open database file");
@@ -601,6 +626,9 @@ async function migrating_together() -> null {
 }
 
 async function main() -> i32 {
+    let words = args();
+    if (len(words) == 3 && words[1] == "open") return await open_file(words[2]);
+
     await migrating();
     await altering();
     await generating();
