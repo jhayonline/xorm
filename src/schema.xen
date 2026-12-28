@@ -1,0 +1,454 @@
+grab { identifier } from "identifier";
+grab { value_of, Value } from "value";
+grab { name_of } from "std::types";
+
+# --- Columns ---
+
+export enum ColumnType {
+    Uuid,
+    String,
+    StringLen(i32),
+    Text,
+    SmallInteger,
+    Integer,
+    BigInteger,
+    Float,
+    Double,
+    Decimal,
+    DecimalLen(string),
+    Boolean,
+    Date,
+    DateTime,
+    TimestampWithTimeZone,
+    Json
+}
+
+# What a column has when a row doesn't say.
+export enum Default {
+    Nothing,
+    Constant(Value),
+    Now
+}
+
+# A value that the database works out.
+export struct Expr {
+    now: bool = true
+}
+
+export function Expr::current_timestamp() -> Expr {
+    return Expr {};
+}
+
+export struct ColumnDef {
+    name: string,
+    kind: ColumnType = String,
+    is_required: bool = false,
+    is_key: bool = false,
+    is_unique: bool = false,
+    counts_up: bool = false,
+    otherwise: Default = Nothing
+}
+
+export function ColumnDef::new<E>(name: E) -> ColumnDef {
+    return ColumnDef { name: identifier(name) };
+}
+
+function of_type(column: ColumnDef, kind: ColumnType) -> ColumnDef {
+    let mut next = column;
+    next.kind = kind;
+
+    return next;
+}
+
+export function ColumnDef::uuid(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::Uuid);
+}
+
+export function ColumnDef::string(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::String);
+}
+
+export function ColumnDef::string_len(column: ColumnDef, most: i32) -> ColumnDef {
+    return of_type(column, ColumnType::StringLen(most));
+}
+
+export function ColumnDef::text(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::Text);
+}
+
+export function ColumnDef::small_integer(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::SmallInteger);
+}
+
+export function ColumnDef::integer(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::Integer);
+}
+
+export function ColumnDef::big_integer(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::BigInteger);
+}
+
+export function ColumnDef::float(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::Float);
+}
+
+export function ColumnDef::double(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::Double);
+}
+
+export function ColumnDef::decimal(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::Decimal);
+}
+
+# `digits` in all, and `places` of them after the point.
+export function ColumnDef::decimal_len(column: ColumnDef, digits: i32, places: i32) -> ColumnDef {
+    return of_type(column, ColumnType::DecimalLen("{digits}, {places}"));
+}
+
+export function ColumnDef::boolean(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::Boolean);
+}
+
+export function ColumnDef::date(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::Date);
+}
+
+export function ColumnDef::date_time(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::DateTime);
+}
+
+export function ColumnDef::timestamp_with_time_zone(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::TimestampWithTimeZone);
+}
+
+export function ColumnDef::json(column: ColumnDef) -> ColumnDef {
+    return of_type(column, ColumnType::Json);
+}
+
+export function ColumnDef::not_null(column: ColumnDef) -> ColumnDef {
+    let mut next = column;
+    next.is_required = true;
+
+    return next;
+}
+
+export function ColumnDef::null(column: ColumnDef) -> ColumnDef {
+    let mut next = column;
+    next.is_required = false;
+
+    return next;
+}
+
+export function ColumnDef::primary_key(column: ColumnDef) -> ColumnDef {
+    let mut next = column;
+    next.is_key = true;
+
+    return next;
+}
+
+export function ColumnDef::unique_key(column: ColumnDef) -> ColumnDef {
+    let mut next = column;
+    next.is_unique = true;
+
+    return next;
+}
+
+# The database never gives the number of a deleted row again.
+export function ColumnDef::auto_increment(column: ColumnDef) -> ColumnDef {
+    let mut next = column;
+    next.counts_up = true;
+
+    return next;
+}
+
+# A value, or `Expr::current_timestamp()`.
+export function ColumnDef::default<T>(column: ColumnDef, value: T) -> ColumnDef {
+    let kind = name_of<T>();
+    let mut next = column;
+    next.otherwise = kind == "Expr" ? Default::Now : Default::Constant(value_of(serialize(value), kind));
+
+    return next;
+}
+
+# --- Foreign keys ---
+
+export enum ForeignKeyAction {
+    Restrict,
+    Cascade,
+    SetNull,
+    NoAction,
+    SetDefault
+}
+
+export struct ForeignKey {}
+
+export struct ForeignKeyCreate {
+    name: string = "",
+    from_table: string = "",
+    from_column: string = "",
+    to_table: string = "",
+    to_column: string = "",
+    delete: Option<ForeignKeyAction> = None,
+    update: Option<ForeignKeyAction> = None
+}
+
+export function ForeignKey::create() -> ForeignKeyCreate {
+    return ForeignKeyCreate {};
+}
+
+export function ForeignKeyCreate::name(key: ForeignKeyCreate, name: string) -> ForeignKeyCreate {
+    let mut next = key;
+    next.name = name;
+
+    return next;
+}
+
+export function ForeignKeyCreate::from<T, C>(key: ForeignKeyCreate, table: T, column: C) -> ForeignKeyCreate {
+    let mut next = key;
+    next.from_table = identifier(table);
+    next.from_column = identifier(column);
+
+    return next;
+}
+
+export function ForeignKeyCreate::to<T, C>(key: ForeignKeyCreate, table: T, column: C) -> ForeignKeyCreate {
+    let mut next = key;
+    next.to_table = identifier(table);
+    next.to_column = identifier(column);
+
+    return next;
+}
+
+export function ForeignKeyCreate::on_delete(key: ForeignKeyCreate, action: ForeignKeyAction) -> ForeignKeyCreate {
+    let mut next = key;
+    next.delete = Some(action);
+
+    return next;
+}
+
+export function ForeignKeyCreate::on_update(key: ForeignKeyCreate, action: ForeignKeyAction) -> ForeignKeyCreate {
+    let mut next = key;
+    next.update = Some(action);
+
+    return next;
+}
+
+# --- Indexes ---
+
+export struct Index {}
+
+export struct IndexCreate {
+    name: string = "",
+    table: string = "",
+    columns: list<string> = [],
+    is_unique: bool = false,
+    can_exist: bool = false
+}
+
+export struct IndexDrop {
+    name: string = "",
+    can_miss: bool = false
+}
+
+export function Index::create() -> IndexCreate {
+    return IndexCreate {};
+}
+
+export function Index::drop() -> IndexDrop {
+    return IndexDrop {};
+}
+
+export function IndexCreate::name(index: IndexCreate, name: string) -> IndexCreate {
+    let mut next = index;
+    next.name = name;
+
+    return next;
+}
+
+export function IndexCreate::table<T>(index: IndexCreate, table: T) -> IndexCreate {
+    let mut next = index;
+    next.table = identifier(table);
+
+    return next;
+}
+
+export function IndexCreate::col<C>(index: IndexCreate, column: C) -> IndexCreate {
+    let mut next = index;
+    next.columns = index.columns + [identifier(column)];
+
+    return next;
+}
+
+export function IndexCreate::unique(index: IndexCreate) -> IndexCreate {
+    let mut next = index;
+    next.is_unique = true;
+
+    return next;
+}
+
+export function IndexCreate::if_not_exists(index: IndexCreate) -> IndexCreate {
+    let mut next = index;
+    next.can_exist = true;
+
+    return next;
+}
+
+export function IndexDrop::name(index: IndexDrop, name: string) -> IndexDrop {
+    let mut next = index;
+    next.name = name;
+
+    return next;
+}
+
+export function IndexDrop::if_exists(index: IndexDrop) -> IndexDrop {
+    let mut next = index;
+    next.can_miss = true;
+
+    return next;
+}
+
+# --- Tables ---
+
+export struct Table {}
+
+export struct TableCreate {
+    name: string = "",
+    can_exist: bool = false,
+    columns: list<ColumnDef> = [],
+    # The columns of a key that is made of several.
+    key: list<string> = [],
+    foreign_keys: list<ForeignKeyCreate> = []
+}
+
+export function Table::create() -> TableCreate {
+    return TableCreate {};
+}
+
+export function TableCreate::table<T>(create: TableCreate, table: T) -> TableCreate {
+    let mut next = create;
+    next.name = identifier(table);
+
+    return next;
+}
+
+export function TableCreate::if_not_exists(create: TableCreate) -> TableCreate {
+    let mut next = create;
+    next.can_exist = true;
+
+    return next;
+}
+
+export function TableCreate::col(create: TableCreate, column: ColumnDef) -> TableCreate {
+    let mut next = create;
+    next.columns = create.columns + [column];
+
+    return next;
+}
+
+export function TableCreate::primary_key(create: TableCreate, key: IndexCreate) -> TableCreate {
+    let mut next = create;
+    next.key = key.columns;
+
+    return next;
+}
+
+export function TableCreate::foreign_key(create: TableCreate, key: ForeignKeyCreate) -> TableCreate {
+    let mut next = create;
+    next.foreign_keys = create.foreign_keys + [key];
+
+    return next;
+}
+
+export struct TableDrop {
+    name: string = "",
+    can_miss: bool = false
+}
+
+export function Table::drop() -> TableDrop {
+    return TableDrop {};
+}
+
+export function TableDrop::table<T>(drop: TableDrop, table: T) -> TableDrop {
+    let mut next = drop;
+    next.name = identifier(table);
+
+    return next;
+}
+
+export function TableDrop::if_exists(drop: TableDrop) -> TableDrop {
+    let mut next = drop;
+    next.can_miss = true;
+
+    return next;
+}
+
+export struct RenameColumn {
+    before: string,
+    after: string
+}
+
+export enum TableChange {
+    Add(ColumnDef),
+    Drop(string),
+    Rename(RenameColumn)
+}
+
+export struct TableAlter {
+    name: string = "",
+    changes: list<TableChange> = []
+}
+
+export function Table::alter() -> TableAlter {
+    return TableAlter {};
+}
+
+export function TableAlter::table<T>(alter: TableAlter, table: T) -> TableAlter {
+    let mut next = alter;
+    next.name = identifier(table);
+
+    return next;
+}
+
+function with_change(alter: TableAlter, change: TableChange) -> TableAlter {
+    let mut next = alter;
+    next.changes = alter.changes + [change];
+
+    return next;
+}
+
+export function TableAlter::add_column(alter: TableAlter, column: ColumnDef) -> TableAlter {
+    return with_change(alter, TableChange::Add(column));
+}
+
+export function TableAlter::drop_column<C>(alter: TableAlter, column: C) -> TableAlter {
+    return with_change(alter, TableChange::Drop(identifier(column)));
+}
+
+export function TableAlter::rename_column<A, B>(alter: TableAlter, before: A, after: B) -> TableAlter {
+    return with_change(alter, TableChange::Rename(RenameColumn { before: identifier(before), after: identifier(after) }));
+}
+
+export struct TableRename {
+    before: string = "",
+    after: string = ""
+}
+
+export function Table::rename() -> TableRename {
+    return TableRename {};
+}
+
+export function TableRename::table<A, B>(rename: TableRename, before: A, after: B) -> TableRename {
+    return TableRename { before: identifier(before), after: identifier(after) };
+}
+
+export struct TableTruncate {
+    name: string = ""
+}
+
+export function Table::truncate() -> TableTruncate {
+    return TableTruncate {};
+}
+
+export function TableTruncate::table<T>(truncate: TableTruncate, table: T) -> TableTruncate {
+    return TableTruncate { name: identifier(table) };
+}
