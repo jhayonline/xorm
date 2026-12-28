@@ -1,0 +1,158 @@
+# The SQL that SQLite wants for the changes in `schema`.
+
+grab { ColumnDef, ColumnType, Default, ForeignKeyAction, ForeignKeyCreate, IndexCreate, IndexDrop, TableAlter, TableChange, TableCreate, TableDrop, TableRename, TableTruncate } from "schema";
+grab { Value } from "value";
+grab { quoted } from "table";
+grab { join, replace } from "std::text";
+
+function type_sql(kind: ColumnType) -> string {
+    return match kind {
+        Uuid => "TEXT"
+        String => "TEXT"
+        StringLen(most) => "TEXT"
+        Text => "TEXT"
+        SmallInteger => "INTEGER"
+        Integer => "INTEGER"
+        BigInteger => "INTEGER"
+        Float => "REAL"
+        Double => "REAL"
+        Decimal => "DECIMAL"
+        DecimalLen(size) => "DECIMAL({size})"
+        Boolean => "BOOLEAN"
+        Date => "TEXT"
+        DateTime => "TEXT"
+        TimestampWithTimeZone => "TEXT"
+        Json => "TEXT"
+    };
+}
+
+function literal(value: Value) -> string {
+    return match value {
+        Nothing => "NULL"
+        Whole(number) => "{number}"
+        Real(number) => serialize(number)
+        Text(text) => "'" + replace(text, "'", "''") + "'"
+    };
+}
+
+function default_sql(otherwise: Default) -> string {
+    return match otherwise {
+        Nothing => ""
+        Constant(value) => " DEFAULT " + literal(value)
+        # As xorm writes dates itself, so that they can be compared.
+        Now => " DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z', 'now'))"
+    };
+}
+
+function column_sql(column: ColumnDef) -> string {
+    let mut sql = "{quoted(column.name)} {type_sql(column.kind)}";
+    # A key can be null in SQLite if nobody says otherwise.
+    if (column.is_required || column.is_key) sql = sql + " NOT NULL";
+    sql = sql + default_sql(column.otherwise);
+    if (column.is_key) sql = sql + " PRIMARY KEY";
+    if (column.counts_up) sql = sql + " AUTOINCREMENT";
+    if (column.is_unique) sql = sql + " UNIQUE";
+
+    return sql;
+}
+
+function action_sql(when: string, action: Option<ForeignKeyAction>) -> string {
+    return match action {
+        Some(action) => " ON {when} " + action_name(action)
+        None => ""
+    };
+}
+
+function action_name(action: ForeignKeyAction) -> string {
+    return match action {
+        Restrict => "RESTRICT"
+        Cascade => "CASCADE"
+        SetNull => "SET NULL"
+        NoAction => "NO ACTION"
+        SetDefault => "SET DEFAULT"
+    };
+}
+
+function foreign_key_sql(table: string, key: ForeignKeyCreate) -> string {
+    if (key.from_column == "" || key.to_table == "") panic("a foreign key of `{table}` needs `from` and `to`");
+    if (key.from_table != table) panic("a foreign key of `{table}` comes from `{key.from_table}`");
+
+    let name = key.name == "" ? "" : "CONSTRAINT {quoted(key.name)} ";
+    let target = "{quoted(key.to_table)} ({quoted(key.to_column)})";
+    let actions = action_sql("DELETE", key.delete) + action_sql("UPDATE", key.update);
+
+    return "{name}FOREIGN KEY ({quoted(key.from_column)}) REFERENCES {target}{actions}";
+}
+
+function all_quoted(names: list<string>) -> string {
+    return join(names.map(quoted), ", ");
+}
+
+function check_name(name: string, what: string) -> null {
+    if (name == "") panic("{what} has no name: say it with `table(...)`");
+}
+
+export function create_table_sql(create: TableCreate) -> string {
+    check_name(create.name, "a new table");
+    if (len(create.columns) == 0) panic("the new table `{create.name}` has no columns");
+
+    let mut parts = create.columns.map(column_sql);
+    if (len(create.key) > 0) parts = parts.append("PRIMARY KEY ({all_quoted(create.key)})");
+    for (key in create.foreign_keys) parts = parts.append(foreign_key_sql(create.name, key));
+
+    let exists = create.can_exist ? "IF NOT EXISTS " : "";
+    let inside = join(parts, ", ");
+    return "CREATE TABLE {exists}{quoted(create.name)} ({inside})";
+}
+
+export function drop_table_sql(drop: TableDrop) -> string {
+    check_name(drop.name, "the table to drop");
+    let exists = drop.can_miss ? "IF EXISTS " : "";
+
+    return "DROP TABLE {exists}{quoted(drop.name)}";
+}
+
+# SQLite takes one change at a time.
+export function alter_table_sql(alter: TableAlter) -> list<string> {
+    check_name(alter.name, "the table to change");
+    if (len(alter.changes) == 0) panic("`{alter.name}` has nothing to change");
+
+    return alter.changes.map(fn(change: TableChange) -> string => "ALTER TABLE {quoted(alter.name)} {change_sql(change)}");
+}
+
+function change_sql(change: TableChange) -> string {
+    return match change {
+        Add(column) => "ADD COLUMN " + column_sql(column)
+        Drop(name) => "DROP COLUMN " + quoted(name)
+        Rename(names) => "RENAME COLUMN {quoted(names.before)} TO {quoted(names.after)}"
+    };
+}
+
+export function rename_table_sql(rename: TableRename) -> string {
+    check_name(rename.before, "the table to rename");
+
+    return "ALTER TABLE {quoted(rename.before)} RENAME TO {quoted(rename.after)}";
+}
+
+export function truncate_table_sql(truncate: TableTruncate) -> string {
+    check_name(truncate.name, "the table to empty");
+
+    return "DELETE FROM {quoted(truncate.name)}";
+}
+
+export function create_index_sql(index: IndexCreate) -> string {
+    check_name(index.table, "the table of an index");
+    if (index.name == "") panic("an index of `{index.table}` has no name: say it with `name(...)`");
+    if (len(index.columns) == 0) panic("the index `{index.name}` has no columns");
+
+    let unique = index.is_unique ? "UNIQUE " : "";
+    let exists = index.can_exist ? "IF NOT EXISTS " : "";
+    return "CREATE {unique}INDEX {exists}{quoted(index.name)} ON {quoted(index.table)} ({all_quoted(index.columns)})";
+}
+
+export function drop_index_sql(index: IndexDrop) -> string {
+    if (index.name == "") panic("the index to drop has no name: say it with `name(...)`");
+    let exists = index.can_miss ? "IF EXISTS " : "";
+
+    return "DROP INDEX {exists}{quoted(index.name)}";
+}
