@@ -93,6 +93,8 @@ let users = await User::find()
 - Queries have `order_by_asc`, `order_by_desc`, `limit` and `offset`. `one` gives an `Option`,
   `all` a list and `count` a number.
 - `User::find().paginate(db, 50)` has `fetch_page(0)`, `num_pages()` and `num_items()`.
+  `fetch_page_and_count(0)` gives all three at once, as `rows`, `num_pages` and `num_items`, and
+  only asks the database to count when the rows don't tell.
 
 An `Option` field is compared with an `Option`: `User::nickname.eq(Some("Ama"))`. Whether `like` and
 `contains` tell `a` from `A` is up to the database: Postgres does, and SQLite and MySQL don't.
