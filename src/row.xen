@@ -1,0 +1,43 @@
+grab { columns_of, keys_of } from "table";
+grab { Value, value_of, json_of } from "value";
+grab { FieldInfo } from "std::types";
+grab { parse_or_panic, get } from "std::json";
+grab { join } from "std::text";
+
+# The JSON of one field of a row.
+export function field_of<T>(row: T, name: string) -> string {
+    let fields = parse_or_panic(serialize(row));
+
+    # `serialize` leaves out a field that is `None`.
+    return match get(fields, name) {
+        Pass(value) => value.raw
+        Fail(error) => "null"
+    };
+}
+
+# What to save for each column. If the key is a single whole number and is 0, the row is new
+# and the database picks its key.
+export function values_of<T>(row: T) -> list<Value> {
+    let has_one_key = len(keys_of<T>()) == 1;
+
+    return columns_of<T>().map(fn(column: FieldInfo) -> Value {
+        let json = field_of(row, column.name);
+        if (has_one_key && column.alias == "PrimaryKey" && json == "0") return Value::Nothing;
+
+        return value_of(json, column.holds);
+    });
+}
+
+# Rows with the columns of `T`, in the order of its fields.
+export function rows_of<T>(rows: list<list<Option<string>>>) -> list<T> {
+    let columns = columns_of<T>();
+    let names = columns.map(fn(column: FieldInfo) -> string => serialize(column.name));
+    let objects = rows.map(fn(row: list<Option<string>>) -> string {
+        let mut fields: list<string> = [];
+        for (i in range(0, len(columns))) fields = fields.append("{names[i]}:{json_of(row[i], columns[i].holds)}");
+
+        return "{{" + join(fields, ",") + "}}";
+    });
+
+    return deserialize("[" + join(objects, ",") + "]");
+}

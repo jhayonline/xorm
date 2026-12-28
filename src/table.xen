@@ -1,0 +1,57 @@
+grab { fields_of, name_of, FieldInfo } from "std::types";
+grab { join, replace } from "std::text";
+
+# The name of the table that keeps rows of `T`.
+export function table_of<T>() -> string {
+    for (field in fields_of<T>()) {
+        if (field.alias == "Table") {
+            return match field.default {
+                Some(name) => deserialize<string>(name)
+                None => ""
+            };
+        }
+    }
+
+    panic("`{name_of<T>()}` has no field that says its table, such as `table: Table = \"users\"`");
+}
+
+# The fields that are in the database.
+export function columns_of<T>() -> list<FieldInfo> {
+    return fields_of<T>().filter(fn(field: FieldInfo) -> bool => !field.constant);
+}
+
+# More than one if the key is made of several fields.
+export function keys_of<T>() -> list<FieldInfo> {
+    let keys = columns_of<T>().filter(fn(field: FieldInfo) -> bool => field.alias == "PrimaryKey");
+
+    if (len(keys) == 0) panic("`{name_of<T>()}` has no field that is a `PrimaryKey`");
+
+    return keys;
+}
+
+export function only_key_of<T>() -> FieldInfo {
+    let keys = keys_of<T>();
+
+    if (len(keys) > 1) panic("the key of `{name_of<T>()}` is made of {len(keys)} fields, so use `filter` with each");
+
+    return keys[0];
+}
+
+export function quoted(name: string) -> string {
+    let safe = replace(name, "\"", "\"\"");
+
+    return "\"{safe}\"";
+}
+
+# A column with its table. SQLite takes a name alone that it doesn't know for a text.
+export function place<T>(name: string) -> string {
+    return "{quoted(table_of<T>())}.{quoted(name)}";
+}
+
+# All columns, in the order of the fields.
+export function places<T>() -> string {
+    let table = quoted(table_of<T>());
+    let names = columns_of<T>().map(fn(column: FieldInfo) -> string => "{table}.{quoted(column.name)}");
+
+    return join(names, ", ");
+}
