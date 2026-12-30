@@ -5,7 +5,7 @@ grab { Wire, text_of, end_of, wants_tls, needs_tls } from "wire";
 grab { Address } from "address";
 grab { Answer } from "backend";
 grab { Value, is_nothing } from "value";
-grab { float_from_le_bytes, float_to_le_bytes, from_be_bytes, from_le_bytes, from_list, join, slice, to_le_bytes, xor } from "std::bytes";
+grab { f64_from_le_bytes, f64_to_le_bytes, from_be_bytes, from_le_bytes, from_list, join, slice, to_le_bytes, xor } from "std::bytes";
 grab { sha1, sha256 } from "std::crypto";
 grab { join as join_texts, replace, slice as part_of, split } from "std::text";
 
@@ -444,7 +444,7 @@ function data_of(value: Value) -> list<bytes> {
     return match value {
         Nothing => []
         Whole(number) => [to_le_bytes(number, 8)]
-        Real(number) => [float_to_le_bytes(number)]
+        Real(number) => [f64_to_le_bytes(number)]
         Text(text) => sized(bytes(text))
         Exact(text) => sized(bytes(text))
         Moment(text) => [moment_of(text)]
@@ -505,7 +505,7 @@ function cell(reader: Reader, column: Column) -> string {
         let size = kind == 4i64 ? 4 : 8;
         reader.skip_over(size);
 
-        return serialize(float_from_le_bytes(reader.body, reader.place[0] - size, size));
+        return serialize(f64_from_le_bytes(reader.body, reader.place[0] - size, size));
     }
     if (kind == 7i64 || kind == 10i64 || kind == 12i64) return moment(reader, kind == 10i64);
     if (kind == 11i64) return time(reader);

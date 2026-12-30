@@ -35,7 +35,7 @@ async function from_a_database() -> null {
     check("every type", struct_in(text, "Product"), "    table: Table = \"products\",
     id: PrimaryKey<Uuid>,
     price: Decimal,
-    weight: float,
+    weight: f64,
     active: bool,
     made: DateTime,
     sold: Option<DateTime> = None,

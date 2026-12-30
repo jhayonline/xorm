@@ -62,7 +62,7 @@ struct PostTag {
 |---|---|---|---|
 | `i32`, `i64` | `INTEGER` | `integer`, `bigint` | `INT`, `BIGINT` |
 | `bool` | `BOOLEAN` | `boolean` | `BOOLEAN` |
-| `float` | `REAL` | `double precision` | `DOUBLE` |
+| `f64` | `REAL` | `double precision` | `DOUBLE` |
 | `Decimal` | `DECIMAL`, up to 15 digits | `numeric` | `DECIMAL` |
 | `Uuid` | `TEXT` | `uuid` | `BINARY(16)` |
 | `DateTime` | `TEXT` | `timestamptz`, `timestamp` | `DATETIME(6)` |

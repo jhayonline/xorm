@@ -2,18 +2,15 @@ grab { columns_of, is_a, keys_of } from "table";
 grab { Value, Kind, kind_of, value_of, json_of } from "value";
 grab { Answer } from "backend";
 grab { FieldInfo, name_of } from "std::types";
-grab { parse_or_panic, get } from "std::json";
+grab { members } from "std::json";
 grab { join, slice, split, starts_with } from "std::text";
 
 # The JSON of one field of a row.
 export function field_of<T>(row: T, name: string) -> string {
-    let fields = parse_or_panic(serialize(row));
+    let fields = members(serialize(row));
 
     # `serialize` leaves out a field that is `None`.
-    return match get(fields, name) {
-        Pass(value) => value.raw
-        Fail(error) => "null"
-    };
+    return contains(fields, name) ? fields[name] : "null";
 }
 
 # If the key is a single whole number and is 0, the row is new and the database picks its key.
@@ -68,8 +65,8 @@ function rows_at<T>(rows: list<list<Option<string>>>, found: list<i32>) -> list<
 # Rows as tuples, or as single values if there is one column.
 export function tuples_of<T>(answer: Answer) -> list<T> {
     let whole = name_of<T>();
-    let is_tuple = starts_with(whole, "(");
-    let types = is_tuple ? types_in(slice(whole, 1, len(whole) - 1)) : [whole];
+    let is_tuple = starts_with(whole, "tuple<");
+    let types = is_tuple ? types_in(slice(whole, 6, len(whole) - 1)) : [whole];
     let kinds = types.map(kind_of);
     if (len(kinds) != len(answer.columns)) panic("the query gives {len(answer.columns)} columns, and `{whole}` has {len(kinds)}");
 

@@ -16,8 +16,8 @@ struct Kinds {
     negative: i64,
     huge: string,
     exact: Decimal,
-    fraction: float,
-    short: float,
+    fraction: f64,
+    short: f64,
     yes: bool,
     letters: string,
     day: string,
@@ -55,7 +55,7 @@ async function kinds() -> null {
 struct Numbers {
     a: i32,
     b: i32,
-    c: float,
+    c: f64,
     d: DateTime
 }
 

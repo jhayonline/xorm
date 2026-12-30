@@ -176,7 +176,7 @@ function sqlite_kind(written: string) -> string {
     if (contains(written, "datetime") || contains(written, "timestamp")) return "DateTime";
     if (contains(written, "int")) return "i64";
     if (contains(written, "decimal") || contains(written, "numeric")) return "Decimal";
-    if (contains(written, "real") || contains(written, "floa") || contains(written, "doub")) return "float";
+    if (contains(written, "real") || contains(written, "floa") || contains(written, "doub")) return "f64";
 
     return "string";
 }
@@ -251,7 +251,7 @@ function links_in(rows: list<list<string>>) -> list<Link> {
 function postgres_kind(written: string) -> string {
     if (contains(["smallint", "integer"], written)) return "i32";
     if (written == "bigint") return "i64";
-    if (contains(["real", "double precision"], written)) return "float";
+    if (contains(["real", "double precision"], written)) return "f64";
     if (written == "numeric") return "Decimal";
     if (written == "boolean") return "bool";
     if (written == "uuid") return "Uuid";
@@ -309,7 +309,7 @@ function mysql_kind(kind: string, written: string) -> string {
     # An `int unsigned` goes up to 4294967295.
     if (kind == "bigint" || (kind == "int" && contains(written, "unsigned"))) return "i64";
     if (contains(["tinyint", "smallint", "mediumint", "int", "year"], kind)) return "i32";
-    if (kind == "float" || kind == "double") return "float";
+    if (kind == "float" || kind == "double") return "f64";
     if (kind == "decimal") return "Decimal";
     if (kind == "datetime" || kind == "timestamp") return "DateTime";
     if (written == "binary(16)" || kind == "uuid") return "Uuid";

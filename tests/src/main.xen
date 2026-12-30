@@ -332,7 +332,7 @@ struct Group {
 
 struct Totals {
     total: Option<i64>,
-    mean: Option<float>,
+    mean: Option<f64>,
     youngest: Option<i32>
 }
 
@@ -348,7 +348,7 @@ async function some_columns() -> null {
     check("tuples", "{pairs[0][0]} {serialize(pairs[1][1])} {len(pairs)}", "ama@shop.com null 3");
     let ages = await User::find().select_only().column(User::age).order_by_desc(User::age).limit(2).into_tuple<i32>().all(db);
     check("single values", serialize(ages), "[45,30]");
-    await fails("too few", async fn() -> null { await User::find().select_only().column(User::age).into_tuple<tuple<i32, i32>>().all(db); }, "the query gives 1 columns, and `(i32, i32)` has 2");
+    await fails("too few", async fn() -> null { await User::find().select_only().column(User::age).into_tuple<tuple<i32, i32>>().all(db); }, "the query gives 1 columns, and `tuple<i32, i32>` has 2");
     await fails("a model without a column", async fn() -> null { await User::find().select_only().column(User::id).into_model<Emails>().all(db); }, "the query gives no column `email`, which `Emails` needs");
 
     let totals = User::find().select_only().column_as(User::age.sum(), "total").column_as(User::age.avg(), "mean").column_as(User::age.min(), "youngest").into_model<Totals>();

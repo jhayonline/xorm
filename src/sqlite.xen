@@ -1,6 +1,6 @@
 grab { Answer } from "backend";
 grab { Value } from "value";
-grab { open, execute, prepare, bind_i64, bind_float, bind_string, bind_null, step, column_count, column_name, column_string, row, finalize } from "std::db";
+grab { open, execute, prepare, bind_i64, bind_f64, bind_string, bind_null, step, column_count, column_name, column_string, row, finalize } from "std::db";
 grab { parse_i64, replace } from "std::text";
 grab { monotonic_millis, sleep_millis } from "std::time";
 
@@ -80,7 +80,7 @@ function bind(statement: i64, place: i32, value: Value) -> null {
     return match value {
         Nothing => bind_null(statement, place)
         Whole(number) => bind_i64(statement, place, number)
-        Real(number) => bind_float(statement, place, number)
+        Real(number) => bind_f64(statement, place, number)
         Text(text) => bind_string(statement, place, text)
         Exact(text) => bind_string(statement, place, checked(text))
         Moment(text) => bind_string(statement, place, text)
@@ -88,7 +88,7 @@ function bind(statement: i64, place: i32, value: Value) -> null {
     };
 }
 
-# SQLite keeps a number with a fraction as a float, which is exact up to 15 digits.
+# SQLite keeps a number with a fraction as a double, which is exact up to 15 digits.
 function checked(text: string) -> string {
     let digits = replace(text, "-", "");
     let number = replace(digits, ".", "");

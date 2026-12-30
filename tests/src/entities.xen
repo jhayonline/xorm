@@ -49,7 +49,7 @@ export struct Product {
     table: Table = "products",
     id: PrimaryKey<Uuid>,
     price: Decimal,
-    weight: float,
+    weight: f64,
     active: bool,
     made: DateTime,
     sold: Option<DateTime> = None,

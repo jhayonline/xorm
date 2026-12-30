@@ -1,12 +1,12 @@
 grab { Decimal } from "std::decimal";
 grab { name_of } from "std::types";
-grab { slice, split, starts_with, replace, parse_i64, parse_float } from "std::text";
+grab { slice, split, starts_with, replace, parse_i64, parse_f64 } from "std::text";
 
 # A value on its way to the database.
 export enum Value {
     Nothing,
     Whole(i64),
-    Real(float),
+    Real(f64),
     Text(string),
     # A `Decimal`, a `DateTime` and a `Uuid`, which each database writes in its own way.
     Exact(string),
@@ -51,7 +51,7 @@ export function value_of(json: string, holds: string) -> Value {
     let kind = inside(holds);
 
     if (!starts_with(json, "\"")) {
-        if (kind == "float") return Value::Real(deserialize(json));
+        if (kind == "f64" || kind == "f32") return Value::Real(deserialize(json));
 
         return Value::Whole(deserialize(json));
     }
@@ -116,11 +116,13 @@ export enum Kind {
     Other
 }
 
+const NUMBERS: list<string> = ["i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "f32", "f64"];
+
 # From the type of a field, which `Option` changes nothing about.
 export function kind_of(holds: string) -> Kind {
     let kind = inside(holds);
     if (kind == "string") return Kind::Words;
-    if (kind == "i32" || kind == "i64" || kind == "float") return Kind::Number;
+    if (contains(NUMBERS, kind)) return Kind::Number;
     if (kind == "bool") return Kind::Flag;
     if (kind == "Decimal") return Kind::Exact;
     if (kind == "DateTime") return Kind::Moment;
@@ -142,7 +144,7 @@ export function json_of(cell: Option<string>, kind: Kind) -> string {
 function json_of_text(text: string, kind: Kind) -> string {
     return match kind {
         Words => serialize(text)
-        Number => is_some(parse_float(text)) ? text : json_of_other(text)
+        Number => is_some(parse_f64(text)) ? text : json_of_other(text)
         Flag => json_of_flag(text)
         Exact => serialize(plain_decimal(text))
         Moment => serialize(plain_date(text))
@@ -162,7 +164,7 @@ function json_of_other(text: string) -> string {
     return starts_with(text, "{{") || starts_with(text, "[") ? text : serialize(text);
 }
 
-function is_some(number: Option<float>) -> bool {
+function is_some(number: Option<f64>) -> bool {
     return match number {
         Some(value) => true
         None => false
